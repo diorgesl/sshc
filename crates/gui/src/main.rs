@@ -1,15 +1,17 @@
+mod files;
 mod keychain;
-mod sftp;
 mod update;
 
 use anyhow::Result;
 use eframe::egui;
-use sftp::{
-    apply_saved_paths, load_sftp_state, save_sftp_state, session_path_key, sftp_modals, sftp_view,
-    ConnState, SftpAction, SftpState, SftpTab,
+use files::{
+    apply_saved_paths, files_modals, files_path_key, files_view, load_files_state,
+    save_files_state, ConnState, FilesAction, FilesConnectError, FilesKind, FilesState, FilesTab,
+    RemoteCredentials,
 };
 use sshc_core::{cloud, securecrt, Protocol, Session, SessionEntry, Store};
-use sshc_net::sftp::SftpConnection;
+use sshc_net::ftp::{FtpConnectError, FtpCredentials};
+use sshc_net::remote::RemoteConnection;
 use sshc_net::{Connection, Credentials};
 use sshc_sync::telegram::{self, BackupReport, RestoreReport, TelegramConfig};
 use sshc_term::{Color, Terminal};
@@ -20,6 +22,7 @@ use std::path::{Path, PathBuf};
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(96, 165, 250);
 const TERM_BG: egui::Color32 = egui::Color32::from_rgb(12, 14, 18);
 const ERROR: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
+const WARN: egui::Color32 = egui::Color32::from_rgb(251, 191, 36);
 
 fn main() -> Result<()> {
     let (width, height) = if std::env::var_os("SSHC_GUI_SMOKE").is_some() {
@@ -364,7 +367,7 @@ struct Tab {
 #[allow(clippy::large_enum_variant)]
 enum TabBody {
     Terminal(TerminalTab),
-    Sftp(SftpTab),
+    Files(FilesTab),
 }
 
 /// Estado do terminal de uma aba.
@@ -392,9 +395,9 @@ struct PendingConnect {
 }
 
 /// Conexão SFTP em andamento: como o terminal, o handshake roda em thread.
-struct PendingSftp {
+struct PendingFiles {
     tab_id: u64,
-    rx: std::sync::mpsc::Receiver<std::result::Result<SftpConnection, String>>,
+    rx: std::sync::mpsc::Receiver<std::result::Result<RemoteConnection, FilesConnectError>>,
 }
 
 /// Janela de backup/restore no Telegram; o tráfego de rede roda em thread.
@@ -839,6 +842,50 @@ impl SshAuth {
     }
 }
 
+/// Credenciais de uma aba FTP. A senha só vive aqui e no Keychain.
+struct FtpAuth {
+    session: Session,
+    tab_id: u64,
+    user: String,
+    password: String,
+    anonymous: bool,
+    save_to_keychain: bool,
+    error: Option<String>,
+}
+
+impl FtpAuth {
+    fn new(session: Session, tab_id: u64) -> Self {
+        let user = session.user.clone().unwrap_or_default();
+        Self {
+            anonymous: user.trim().is_empty(),
+            session,
+            tab_id,
+            user,
+            password: String::new(),
+            save_to_keychain: true,
+            error: None,
+        }
+    }
+
+    fn credentials(&self) -> std::result::Result<FtpCredentials, String> {
+        if self.anonymous {
+            Ok(FtpCredentials {
+                user: "anonymous".to_string(),
+                password: self.password.clone(),
+                anonymous: true,
+            })
+        } else if self.user.trim().is_empty() {
+            Err("informe o usuário ou marque acesso anônimo".to_string())
+        } else {
+            Ok(FtpCredentials {
+                user: self.user.trim().to_string(),
+                password: self.password.clone(),
+                anonymous: false,
+            })
+        }
+    }
+}
+
 /// Para onde o diálogo de autenticação deve mandar as credenciais.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuthTarget {
@@ -864,6 +911,7 @@ struct App {
     import_path: String,
     form: Option<FormState>,
     auth: Option<SshAuth>,
+    ftp_auth: Option<FtpAuth>,
     pw_import_open: bool,
     pw_list: String,
     pw_message: Option<String>,
@@ -875,11 +923,11 @@ struct App {
     active: Option<u64>,
     next_tab_id: u64,
     pending: Vec<PendingConnect>,
-    pending_sftp: Vec<PendingSftp>,
+    pending_files: Vec<PendingFiles>,
     /// (aba, chave do Keychain, senha) a gravar quando o connect SFTP der certo.
-    sftp_saves: Vec<(u64, String, String)>,
+    files_saves: Vec<(u64, String, String)>,
     /// Estado persistido do explorador SFTP (ocultos, divisória e caminhos).
-    sftp_state: SftpState,
+    files_state: FilesState,
     focus_terminal: bool,
     last_log_dir: Option<PathBuf>,
     reload_requested: bool,
@@ -896,7 +944,7 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // Cópias locais de edição remota (Task 13) mais velhas que 24 h não
         // devem acumular no temp do SO.
-        sftp::cleanup_edit_temp(&sftp::edit_temp_root(), sftp::EDIT_MAX_AGE);
+        files::cleanup_edit_temp(&files::edit_temp_root(), files::EDIT_MAX_AGE);
         let theme = ThemeChoice::load();
         apply_theme(&cc.egui_ctx, theme);
         let mut app = Self {
@@ -908,6 +956,7 @@ impl App {
             import_path: String::new(),
             form: None,
             auth: None,
+            ftp_auth: None,
             pw_import_open: false,
             pw_list: String::new(),
             pw_message: None,
@@ -918,9 +967,9 @@ impl App {
             active: None,
             next_tab_id: 1,
             pending: Vec::new(),
-            pending_sftp: Vec::new(),
-            sftp_saves: Vec::new(),
-            sftp_state: load_sftp_state(&sftp::sftp_state_path()),
+            pending_files: Vec::new(),
+            files_saves: Vec::new(),
+            files_state: load_files_state(&files::files_state_path()),
             focus_terminal: false,
             last_log_dir: None,
             reload_requested: false,
@@ -1074,9 +1123,14 @@ impl App {
     }
 
     /// Acha a aba SFTP de uma sessão (mesma regra de tab_index).
-    fn sftp_tab_index(&self, path: &Option<PathBuf>, session: &Session) -> Option<usize> {
+    fn files_tab_index(
+        &self,
+        path: &Option<PathBuf>,
+        session: &Session,
+        kind: FilesKind,
+    ) -> Option<usize> {
         self.tabs.iter().position(|tab| {
-            matches!(&tab.body, TabBody::Sftp(_))
+            matches!(&tab.body, TabBody::Files(files) if files.kind == kind)
                 && match path {
                     Some(path) => tab.path.as_deref() == Some(path.as_path()),
                     None => {
@@ -1089,9 +1143,9 @@ impl App {
     }
 
     /// Fechar uma aba SFTP com transferência ativa pede confirmação.
-    fn close_sftp_tab(&mut self, id: u64) {
+    fn close_files_tab(&mut self, id: u64) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-            if let TabBody::Sftp(sftp) = &mut tab.body {
+            if let TabBody::Files(sftp) = &mut tab.body {
                 // Descartar a conexão cancela os jobs do worker.
                 sftp.disconnect();
             }
@@ -1104,7 +1158,7 @@ impl App {
             return;
         };
         let needs_confirm = match &mut self.tabs[index].body {
-            TabBody::Sftp(sftp) => sftp.request_close(id),
+            TabBody::Files(sftp) => sftp.request_close(id),
             TabBody::Terminal(_) => false,
         };
         if needs_confirm {
@@ -1121,8 +1175,8 @@ impl App {
         };
         self.tabs.remove(index);
         // Fechar durante o connect descarta o que chegar depois.
-        self.pending_sftp.retain(|pending| pending.tab_id != id);
-        self.sftp_saves.retain(|(tab_id, _, _)| *tab_id != id);
+        self.pending_files.retain(|pending| pending.tab_id != id);
+        self.files_saves.retain(|(tab_id, _, _)| *tab_id != id);
         if self.tabs.is_empty() {
             self.active = None;
         } else if self.active == Some(id) {
@@ -1140,6 +1194,10 @@ impl App {
 
     /// SSH tenta agent + ~/.ssh sozinho (como o `ssh`); senha só se falhar.
     fn request_connect(&mut self, session: Session, path: Option<PathBuf>) {
+        if matches!(session.protocol, Protocol::Ftp) {
+            self.request_ftp_connect(session, path);
+            return;
+        }
         // Aba já existe: ativa e, se estiver caída, reconecta nela.
         if let Some(index) = self.tab_index(&path, &session) {
             self.active = Some(self.tabs[index].id);
@@ -1196,7 +1254,7 @@ impl App {
 
     /// Abre (ou ativa) a aba SFTP de uma sessão SSH.
     fn open_sftp(&mut self, session: Session, path: Option<PathBuf>, creds: Option<Credentials>) {
-        if let Some(index) = self.sftp_tab_index(&path, &session) {
+        if let Some(index) = self.files_tab_index(&path, &session, FilesKind::Sftp) {
             self.active = Some(self.tabs[index].id);
             self.focus_terminal = false;
             return;
@@ -1208,11 +1266,11 @@ impl App {
             id,
             session,
             path,
-            body: TabBody::Sftp(SftpTab::connecting(Some(creds.clone()))),
+            body: TabBody::Files(FilesTab::connecting(Some(creds.clone()))),
         });
         self.active = Some(id);
         self.focus_terminal = false;
-        self.start_sftp_connect(id, creds, None);
+        self.start_files_connect(id, RemoteCredentials::Ssh(creds), None);
     }
 
     /// Abre a conexão numa thread; o resultado chega no `pump`.
@@ -1287,73 +1345,172 @@ impl App {
     }
 
     /// Sobe o connect SFTP da aba numa thread; o resultado chega no `pump`.
-    fn start_sftp_connect(
+    fn start_files_connect(
         &mut self,
         tab_id: u64,
-        creds: Credentials,
+        creds: RemoteCredentials,
         save_password: Option<(String, String)>,
     ) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
-        let TabBody::Sftp(sftp) = &mut self.tabs[index].body else {
+        let TabBody::Files(files) = &mut self.tabs[index].body else {
             return;
         };
-        sftp.creds = Some(creds.clone());
-        sftp.state = ConnState::Connecting;
-        sftp.conn = None;
-        sftp.note = None;
-        sftp.home = None;
+        files.creds = Some(creds.clone());
+        files.state = ConnState::Connecting;
+        files.conn = None;
+        files.note = None;
+        files.home = None;
         let session = self.tabs[index].session.clone();
         // uma tentativa anterior da mesma aba não pode sobrescrever esta
-        self.pending_sftp.retain(|pending| pending.tab_id != tab_id);
-        self.sftp_saves.retain(|(id, _, _)| *id != tab_id);
+        self.pending_files
+            .retain(|pending| pending.tab_id != tab_id);
+        self.files_saves.retain(|(id, _, _)| *id != tab_id);
         if let Some((key, password)) = save_password {
-            self.sftp_saves.push((tab_id, key, password));
+            self.files_saves.push((tab_id, key, password));
         }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result =
-                sshc_net::sftp::connect(&session, creds).map_err(|error| format!("{error:#}"));
+            let result = match creds {
+                RemoteCredentials::Ssh(creds) => sshc_net::sftp::connect(&session, creds)
+                    .map(RemoteConnection::from_sftp)
+                    .map_err(|error| {
+                        let message = format!("{error:#}");
+                        if sshc_net::is_auth_error(&message) {
+                            FilesConnectError::Auth(message)
+                        } else {
+                            FilesConnectError::Failed(message)
+                        }
+                    }),
+                RemoteCredentials::Ftp(creds) => sshc_net::ftp::connect(&session, creds)
+                    .map(RemoteConnection::from_ftp)
+                    .map_err(|error| match error {
+                        FtpConnectError::Auth(message) => FilesConnectError::Auth(message),
+                        FtpConnectError::Failed(message) => FilesConnectError::Failed(message),
+                    }),
+            };
             let _ = tx.send(result);
         });
-        self.pending_sftp.push(PendingSftp { tab_id, rx });
+        self.pending_files.push(PendingFiles { tab_id, rx });
         self.focus_terminal = false;
     }
 
-    /// Reconecta a aba SFTP com as credenciais guardadas (Auto se não houver).
-    fn reconnect_sftp(&mut self, tab_id: u64) {
-        let creds = match self
+    /// Reconecta a aba com as credenciais guardadas; FTP sem credenciais
+    /// volta ao diálogo.
+    fn reconnect_files(&mut self, tab_id: u64) {
+        let (kind, creds) = match self
             .tabs
             .iter()
             .find(|tab| tab.id == tab_id)
             .map(|tab| &tab.body)
         {
-            Some(TabBody::Sftp(sftp)) => sftp.creds.clone().unwrap_or(Credentials::Auto),
+            Some(TabBody::Files(files)) => (files.kind, files.creds.clone()),
             _ => return,
         };
-        self.start_sftp_connect(tab_id, creds, None);
+        match creds {
+            Some(creds) => self.start_files_connect(tab_id, creds, None),
+            None if kind == FilesKind::Ftp => self.open_ftp_auth_for_tab(tab_id),
+            None => {
+                self.start_files_connect(tab_id, RemoteCredentials::Ssh(Credentials::Auto), None)
+            }
+        }
     }
 
-    /// Aplica o connect SFTP que terminou; ignora se a aba foi fechada.
-    fn finish_sftp_connect(
+    /// Abre o diálogo FTP para uma aba que ainda não tem credenciais.
+    fn open_ftp_auth_for_tab(&mut self, tab_id: u64) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let session = self.tabs[index].session.clone();
+        if let TabBody::Files(files) = &mut self.tabs[index].body {
+            files.state = ConnState::Failed("informe a senha".to_string());
+        }
+        let mut auth = FtpAuth::new(session, tab_id);
+        auth.error = Some("informe a senha".to_string());
+        self.ftp_auth = Some(auth);
+    }
+
+    /// Abre (ou ativa) a aba de arquivos de uma sessão FTP.
+    fn request_ftp_connect(&mut self, session: Session, path: Option<PathBuf>) {
+        if let Some(index) = self.files_tab_index(&path, &session, FilesKind::Ftp) {
+            self.active = Some(self.tabs[index].id);
+            self.focus_terminal = false;
+            if let TabBody::Files(files) = &self.tabs[index].body {
+                if matches!(files.state, ConnState::Connecting)
+                    || (files.conn.is_some() && matches!(files.state, ConnState::Connected))
+                {
+                    return;
+                }
+            }
+            let id = self.tabs[index].id;
+            self.reconnect_files(id);
+            return;
+        }
+
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            session: session.clone(),
+            path: path.clone(),
+            body: TabBody::Files(FilesTab::connecting_ftp(None)),
+        });
+        self.active = Some(id);
+        self.focus_terminal = false;
+
+        let user = session.user.as_deref().unwrap_or("").trim().to_string();
+        if user.is_empty() {
+            let creds = FtpCredentials {
+                user: "anonymous".to_string(),
+                password: String::new(),
+                anonymous: true,
+            };
+            self.start_files_connect(id, RemoteCredentials::Ftp(creds), None);
+            return;
+        }
+        if let Ok(Some(password)) = keychain::load(&session_key(&session)) {
+            let creds = FtpCredentials {
+                user,
+                password,
+                anonymous: false,
+            };
+            self.start_files_connect(id, RemoteCredentials::Ftp(creds), None);
+            return;
+        }
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+            if let TabBody::Files(files) = &mut self.tabs[index].body {
+                files.state = ConnState::Failed("informe a senha".to_string());
+            }
+        }
+        let mut auth = FtpAuth::new(session, id);
+        auth.error = Some("informe a senha".to_string());
+        self.ftp_auth = Some(auth);
+    }
+
+    /// Aplica o connect que terminou; ignora se a aba foi fechada.
+    fn finish_files_connect(
         &mut self,
         tab_id: u64,
-        result: std::result::Result<SftpConnection, String>,
+        result: std::result::Result<RemoteConnection, FilesConnectError>,
     ) {
         let Some(index) = self
             .tabs
             .iter()
-            .position(|tab| tab.id == tab_id && matches!(&tab.body, TabBody::Sftp(_)))
+            .position(|tab| tab.id == tab_id && matches!(&tab.body, TabBody::Files(_)))
         else {
-            self.sftp_saves.retain(|(id, _, _)| *id != tab_id);
+            self.files_saves.retain(|(id, _, _)| *id != tab_id);
             return;
         };
         let endpoint = self.tabs[index].session.endpoint();
+        let kind = match &self.tabs[index].body {
+            TabBody::Files(files) => files.kind,
+            TabBody::Terminal(_) => return,
+        };
         match result {
             Ok(conn) => {
                 if let Some((_, key, password)) =
-                    self.sftp_saves.iter().find(|(id, _, _)| *id == tab_id)
+                    self.files_saves.iter().find(|(id, _, _)| *id == tab_id)
                 {
                     if let Err(error) = keychain::save(key, password) {
                         self.error = Some(format!("não gravei a senha: {error:#}"));
@@ -1361,36 +1518,28 @@ impl App {
                 }
                 let note = conn.note.clone();
                 let home = conn.home.clone();
+                let caps = conn.caps;
                 let session = self.tabs[index].session.clone();
-                let TabBody::Sftp(sftp) = &mut self.tabs[index].body else {
+                let TabBody::Files(files) = &mut self.tabs[index].body else {
                     return;
                 };
-                sftp.note = (!note.trim().is_empty()).then_some(note);
-                sftp.home = home;
-                sftp.conn = Some(conn);
-                sftp.state = ConnState::Connected;
-                sftp.on_connected();
-                apply_saved_paths(sftp, &self.sftp_state, &session);
+                files.note = (!note.trim().is_empty()).then_some(note);
+                files.home = home;
+                files.caps = caps;
+                files.conn = Some(conn);
+                files.state = ConnState::Connected;
+                files.on_connected();
+                apply_saved_paths(files, &self.files_state, &session);
                 self.active = Some(tab_id);
                 self.error = None;
-                self.message = Some(format!("SFTP conectado em {endpoint}"));
+                self.message = Some(format!("{} conectado em {endpoint}", kind.label()));
             }
-            Err(message) => {
-                let auth_error = sshc_net::is_auth_error(&message);
-                let message = if auth_error {
-                    message
-                } else {
-                    friendly_sftp_error(&message)
-                };
-                {
-                    let TabBody::Sftp(sftp) = &mut self.tabs[index].body else {
-                        return;
-                    };
-                    sftp.conn = None;
-                    sftp.state = ConnState::Failed(message.clone());
+            Err(FilesConnectError::Auth(message)) => {
+                if let TabBody::Files(files) = &mut self.tabs[index].body {
+                    files.conn = None;
+                    files.state = ConnState::Failed(message.clone());
                 }
-                if auth_error {
-                    // como no terminal, abre o diálogo de senha já com o alvo.
+                if kind == FilesKind::Sftp {
                     let mut auth = SshAuth::new(self.tabs[index].session.clone());
                     auth.path = self.tabs[index].path.clone();
                     auth.sftp_tab = Some(tab_id);
@@ -1400,22 +1549,38 @@ impl App {
                     }
                     auth.error = Some(message);
                     self.auth = Some(auth);
+                } else {
+                    let session = self.tabs[index].session.clone();
+                    let mut auth = FtpAuth::new(session, tab_id);
+                    auth.error = Some(message);
+                    self.ftp_auth = Some(auth);
+                }
+            }
+            Err(FilesConnectError::Failed(message)) => {
+                let message = if kind == FilesKind::Sftp {
+                    friendly_sftp_error(&message)
+                } else {
+                    message
+                };
+                if let TabBody::Files(files) = &mut self.tabs[index].body {
+                    files.conn = None;
+                    files.state = ConnState::Failed(message);
                 }
             }
         }
-        self.sftp_saves.retain(|(id, _, _)| *id != tab_id);
+        self.files_saves.retain(|(id, _, _)| *id != tab_id);
     }
 
     /// Persiste caminhos e layout quando alguma aba SFTP sinaliza mudança.
     /// Erros de escrita viram status da aba, nunca derrubam o app.
-    fn save_sftp_state_if_needed(&mut self) {
+    fn save_files_state_if_needed(&mut self) {
         // O smoke não pode sobrescrever o estado real do usuário.
         if self.smoke_frames.is_some() {
             return;
         }
         let mut last_changed = None;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            let TabBody::Sftp(sftp) = &mut tab.body else {
+            let TabBody::Files(sftp) = &mut tab.body else {
                 continue;
             };
             let changes = sftp.take_state_changes();
@@ -1425,21 +1590,21 @@ impl App {
             if changes.paths {
                 // Só grava o remoto confirmado por um Listed Ok: o "/"
                 // provisório do connect ou um caminho que falhou não entram.
-                self.sftp_state
+                self.files_state
                     .paths
-                    .insert(session_path_key(&tab.session), sftp.saved_path());
+                    .insert(files_path_key(&tab.session), sftp.saved_path());
             }
             if changes.layout {
-                self.sftp_state.hidden = sftp.hidden;
-                self.sftp_state.split = sftp.split;
+                self.files_state.hidden = sftp.hidden;
+                self.files_state.split = sftp.split;
             }
             last_changed = Some(index);
         }
         let Some(index) = last_changed else {
             return;
         };
-        if let Err(error) = save_sftp_state(&sftp::sftp_state_path(), &self.sftp_state) {
-            if let TabBody::Sftp(sftp) = &mut self.tabs[index].body {
+        if let Err(error) = save_files_state(&files::files_state_path(), &self.files_state) {
+            if let TabBody::Files(sftp) = &mut self.tabs[index].body {
                 sftp.status = Some(format!("não gravei o estado do SFTP: {error:#}"));
             }
         }
@@ -1507,13 +1672,13 @@ impl App {
                 Err(message) => self.error = Some(message),
             }
         }
-        if !self.pending.is_empty() || !self.pending_sftp.is_empty() {
+        if !self.pending.is_empty() || !self.pending_files.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
 
         // connects SFTP abertos em thread
         let mut sftp_outcomes = Vec::new();
-        self.pending_sftp
+        self.pending_files
             .retain(|pending| match pending.rx.try_recv() {
                 Ok(result) => {
                     sftp_outcomes.push((pending.tab_id, result));
@@ -1521,12 +1686,15 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => true,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    sftp_outcomes.push((pending.tab_id, Err("conexão abortada".to_string())));
+                    sftp_outcomes.push((
+                        pending.tab_id,
+                        Err(FilesConnectError::Failed("conexão abortada".to_string())),
+                    ));
                     false
                 }
             });
         for (tab_id, result) in sftp_outcomes {
-            self.finish_sftp_connect(tab_id, result);
+            self.finish_files_connect(tab_id, result);
         }
 
         let mut any_live = false;
@@ -1558,10 +1726,10 @@ impl App {
                         any_live = true;
                     }
                 }
-                TabBody::Sftp(sftp) => {
+                TabBody::Files(sftp) => {
                     let mut events = Vec::new();
                     if let Some(conn) = &sftp.conn {
-                        while let Ok(event) = conn.events.try_recv() {
+                        while let Ok(event) = conn.events().try_recv() {
                             events.push(event);
                         }
                     }
@@ -1580,7 +1748,11 @@ impl App {
                         closed = true;
                     }
                     if closed {
-                        self.message = Some(format!("SFTP encerrado: {}", tab.session.name));
+                        self.message = Some(format!(
+                            "{} encerrado: {}",
+                            sftp.kind.label(),
+                            tab.session.name
+                        ));
                     }
                     if !sftp.edits.is_empty() {
                         // Metadados das cópias em edição: no máximo 1x/s.
@@ -1857,6 +2029,7 @@ impl eframe::App for App {
 
         let app_modal_open = self.form.is_some()
             || self.auth.is_some()
+            || self.ftp_auth.is_some()
             || self.import_open
             || self.pw_import_open
             || self.confirm_delete.is_some()
@@ -1868,7 +2041,7 @@ impl eframe::App for App {
             .active
             .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
             .is_some_and(|tab| match &tab.body {
-                TabBody::Sftp(sftp) => sftp.has_modal(),
+                TabBody::Files(sftp) => sftp.has_modal(),
                 TabBody::Terminal(_) => false,
             });
         let modal_open = app_modal_open || sftp_modal_open;
@@ -1877,7 +2050,7 @@ impl eframe::App for App {
         let sftp_pane_focused = self
             .active
             .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
-            .is_some_and(|tab| matches!(&tab.body, TabBody::Sftp(_)));
+            .is_some_and(|tab| matches!(&tab.body, TabBody::Files(_)));
 
         // Cmd+F / Ctrl+F: busca no terminal da aba ativa
         if !modal_open
@@ -1996,9 +2169,10 @@ impl eframe::App for App {
                                                 };
                                                 (title, true)
                                             }
-                                            TabBody::Sftp(sftp) => (
-                                                sftp_tab_title(
+                                            TabBody::Files(sftp) => (
+                                                files_tab_title(
                                                     &tab.session.name,
+                                                    sftp.kind,
                                                     sftp.active_jobs(),
                                                 ),
                                                 false,
@@ -2358,7 +2532,7 @@ impl eframe::App for App {
             .active
             .and_then(|id| self.tabs.iter().position(|tab| tab.id == id));
         let mut action = Action::None;
-        let mut sftp_action = SftpAction::None;
+        let mut sftp_action = FilesAction::None;
         let focus = &mut self.focus_terminal;
         let last_log_dir = &mut self.last_log_dir;
         let tabs = &mut self.tabs;
@@ -2367,9 +2541,9 @@ impl eframe::App for App {
                 Some(tab) => {
                     if matches!(&tab.body, TabBody::Terminal(_)) {
                         action = terminal_view(ui, tab, focus, last_log_dir);
-                    } else if let TabBody::Sftp(sftp) = &mut tab.body {
+                    } else if let TabBody::Files(sftp) = &mut tab.body {
                         let session = &tab.session;
-                        sftp_action = sftp_view(ui, sftp, session, modal_open);
+                        sftp_action = files_view(ui, sftp, session, modal_open);
                     }
                 }
                 None => {
@@ -2385,7 +2559,7 @@ impl eframe::App for App {
         });
 
         // Antes de qualquer ação fechar/trocar a aba: grava o que mudou nela.
-        self.save_sftp_state_if_needed();
+        self.save_files_state_if_needed();
 
         match action {
             Action::OpenSftp => {
@@ -2395,7 +2569,7 @@ impl eframe::App for App {
                     .map(|tab| {
                         let creds = match &tab.body {
                             TabBody::Terminal(terminal) => terminal.creds.clone(),
-                            TabBody::Sftp(_) => None,
+                            TabBody::Files(_) => None,
                         };
                         (tab.session.clone(), tab.path.clone(), creds)
                     });
@@ -2416,6 +2590,7 @@ impl eframe::App for App {
                 // por cima (o foco do terminal continua ativo).
                 let modal_open = self.form.is_some()
                     || self.auth.is_some()
+                    || self.ftp_auth.is_some()
                     || self.import_open
                     || self.pw_import_open
                     || self.confirm_delete.is_some()
@@ -2440,16 +2615,16 @@ impl eframe::App for App {
         }
 
         match sftp_action {
-            SftpAction::None => {}
-            SftpAction::Reconnect => {
+            FilesAction::None => {}
+            FilesAction::Reconnect => {
                 let id = active_index
                     .and_then(|index| self.tabs.get(index))
                     .map(|tab| tab.id);
                 if let Some(id) = id {
-                    self.reconnect_sftp(id);
+                    self.reconnect_files(id);
                 }
             }
-            SftpAction::Close => {
+            FilesAction::Close => {
                 let id = active_index
                     .and_then(|index| self.tabs.get(index))
                     .map(|tab| tab.id);
@@ -2457,68 +2632,80 @@ impl eframe::App for App {
                     self.request_close_tab(id);
                 }
             }
-            SftpAction::CloseConfirmed(id) => self.close_sftp_tab(id),
-            SftpAction::Disconnect => {
+            FilesAction::CloseConfirmed(id) => self.close_files_tab(id),
+            FilesAction::Disconnect => {
                 let id = active_index
                     .and_then(|index| self.tabs.get(index))
                     .map(|tab| tab.id);
                 if let Some(id) = id {
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                        if let TabBody::Sftp(sftp) = &mut tab.body {
-                            sftp.disconnect();
+                        let label = match &tab.body {
+                            TabBody::Files(files) => files.kind.label(),
+                            TabBody::Terminal(_) => "SFTP",
+                        };
+                        if let TabBody::Files(files) = &mut tab.body {
+                            files.disconnect();
                         }
-                        self.message = Some(format!("SFTP desconectado: {}", tab.session.name));
+                        self.message = Some(format!("{label} desconectado: {}", tab.session.name));
                     }
                 }
             }
-            SftpAction::NeedAuth => {
+            FilesAction::NeedAuth => {
                 let request = active_index
                     .and_then(|index| self.tabs.get(index))
                     .and_then(|tab| match &tab.body {
-                        TabBody::Sftp(sftp) => Some((
+                        TabBody::Files(files) => Some((
                             tab.id,
                             tab.session.clone(),
                             tab.path.clone(),
-                            match &sftp.state {
+                            match &files.state {
                                 ConnState::Failed(error) => Some(error.clone()),
                                 _ => None,
                             },
+                            files.kind,
                         )),
                         TabBody::Terminal(_) => None,
                     });
-                if let Some((id, session, path, error)) = request {
-                    let mut auth = SshAuth::new(session);
-                    auth.path = path;
-                    auth.sftp_tab = Some(id);
-                    auth.error = error;
-                    self.auth = Some(auth);
+                if let Some((id, session, path, error, kind)) = request {
+                    if kind == FilesKind::Sftp {
+                        let mut auth = SshAuth::new(session);
+                        auth.path = path;
+                        auth.sftp_tab = Some(id);
+                        auth.error = error;
+                        self.auth = Some(auth);
+                    } else {
+                        let mut auth = FtpAuth::new(session, id);
+                        auth.error = error;
+                        self.ftp_auth = Some(auth);
+                    }
                 }
             }
         }
 
         // Modais próprios da aba SFTP ativa (conflito/fechamento). Não
         // empilham sobre os diálogos do App.
-        if !app_modal_open && self.auth.is_none() {
+        if !app_modal_open && self.auth.is_none() && self.ftp_auth.is_none() {
             let modal_close = self.active.and_then(|id| {
                 self.tabs
                     .iter_mut()
                     .find(|tab| tab.id == id)
                     .and_then(|tab| match &mut tab.body {
-                        TabBody::Sftp(sftp) => match sftp_modals(ui.ctx(), sftp) {
-                            SftpAction::CloseConfirmed(id) => Some(id),
+                        TabBody::Files(sftp) => match files_modals(ui.ctx(), sftp) {
+                            FilesAction::CloseConfirmed(id) => Some(id),
                             _ => None,
                         },
                         TabBody::Terminal(_) => None,
                     })
             });
             if let Some(id) = modal_close {
-                self.close_sftp_tab(id);
+                self.close_files_tab(id);
             }
         }
 
         self.show_password_import(ui.ctx());
         self.show_form(ui.ctx());
         self.show_auth(ui.ctx());
+        self.show_ftp_auth(ui.ctx());
         self.show_import(ui.ctx());
         self.show_delete_confirm(ui.ctx());
         self.show_telegram(ui.ctx());
@@ -2548,6 +2735,7 @@ impl App {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.set_min_width(420.0);
+                let ftp = matches!(form.protocol, Protocol::Ftp);
                 egui::Grid::new("form-grid")
                     .num_columns(2)
                     .spacing([10.0, 7.0])
@@ -2603,16 +2791,27 @@ impl App {
                         ui.label("Usuário");
                         ui.add(
                             egui::TextEdit::singleline(&mut form.user)
-                                .hint_text("opcional")
+                                .hint_text(if ftp { "vazio = anônimo" } else { "opcional" })
                                 .desired_width(300.0),
                         );
                         ui.end_row();
 
-                        ui.label("Emulação");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut form.emulation).desired_width(300.0),
-                        );
-                        ui.end_row();
+                        if ftp {
+                            ui.label("");
+                            ui.label(
+                                egui::RichText::new("FTP puro — a senha trafega em claro")
+                                    .color(WARN)
+                                    .small(),
+                            );
+                            ui.end_row();
+                        } else {
+                            ui.label("Emulação");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.emulation)
+                                    .desired_width(300.0),
+                            );
+                            ui.end_row();
+                        }
                     });
 
                 if let Some(err) = &form.error {
@@ -2770,11 +2969,11 @@ impl App {
                         AuthTarget::Sftp(tab_id) => {
                             // o usuário editado no diálogo vale para a aba SFTP
                             if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                                if matches!(&tab.body, TabBody::Sftp(_)) {
+                                if matches!(&tab.body, TabBody::Files(_)) {
                                     tab.session.user = session.user.clone();
                                 }
                             }
-                            self.start_sftp_connect(tab_id, creds, save);
+                            self.start_files_connect(tab_id, RemoteCredentials::Ssh(creds), save);
                         }
                     }
                     return;
@@ -2784,6 +2983,114 @@ impl App {
         }
         if open && !cancel {
             self.auth = Some(auth);
+        }
+    }
+
+    fn show_ftp_auth(&mut self, ctx: &egui::Context) {
+        let Some(mut auth) = self.ftp_auth.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut connect = false;
+        let mut cancel = false;
+
+        egui::Window::new(format!("Conectar em {}", auth.session.endpoint()))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.label(
+                    egui::RichText::new("FTP puro — a senha trafega em claro")
+                        .color(WARN)
+                        .small(),
+                );
+                ui.add_space(4.0);
+                egui::Grid::new("ftp-auth-grid")
+                    .num_columns(2)
+                    .spacing([10.0, 7.0])
+                    .show(ui, |ui| {
+                        ui.label("Usuário");
+                        ui.add_enabled(
+                            !auth.anonymous,
+                            egui::TextEdit::singleline(&mut auth.user).desired_width(260.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("");
+                        ui.checkbox(&mut auth.anonymous, "Acesso anônimo");
+                        ui.end_row();
+
+                        ui.label("Senha");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut auth.password)
+                                .password(true)
+                                .desired_width(260.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("");
+                        ui.add_enabled(
+                            !auth.anonymous,
+                            egui::Checkbox::new(&mut auth.save_to_keychain, "Salvar no Keychain"),
+                        );
+                        ui.end_row();
+                    });
+
+                if let Some(error) = &auth.error {
+                    ui.add_space(4.0);
+                    ui.colored_label(ERROR, error);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(egui::RichText::new("Conectar").strong())
+                        .clicked()
+                    {
+                        connect = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if connect {
+            match auth.credentials() {
+                Ok(creds) => {
+                    let effective_user = if auth.anonymous {
+                        "anonymous".to_string()
+                    } else {
+                        auth.user.trim().to_string()
+                    };
+                    let save =
+                        if auth.save_to_keychain && !auth.anonymous && !auth.password.is_empty() {
+                            Some((
+                                format!(
+                                    "{}:{}:{}",
+                                    auth.session.host, auth.session.port, effective_user
+                                ),
+                                auth.password.clone(),
+                            ))
+                        } else {
+                            None
+                        };
+                    if let Some(index) = self.tabs.iter().position(|tab| tab.id == auth.tab_id) {
+                        self.tabs[index].session.user = Some(effective_user);
+                        if let TabBody::Files(files) = &mut self.tabs[index].body {
+                            files.creds = Some(RemoteCredentials::Ftp(creds.clone()));
+                            files.state = ConnState::Connecting;
+                            files.caps = FilesKind::Ftp.caps();
+                        }
+                    }
+                    self.start_files_connect(auth.tab_id, RemoteCredentials::Ftp(creds), save);
+                    return;
+                }
+                Err(message) => auth.error = Some(message),
+            }
+        }
+        if open && !cancel {
+            self.ftp_auth = Some(auth);
         }
     }
 
@@ -3984,12 +4291,12 @@ fn protocol_name(p: &Protocol) -> &'static str {
     }
 }
 
-/// Título da aba SFTP com o badge de transferências ativas.
-fn sftp_tab_title(name: &str, active: usize) -> String {
+/// Título da aba com o backend e o badge de transferências ativas.
+fn files_tab_title(name: &str, kind: FilesKind, active: usize) -> String {
     if active > 0 {
-        format!("SFTP · {name} ({active})")
+        format!("{} · {name} ({active})", kind.label())
     } else {
-        format!("SFTP · {name}")
+        format!("{} · {name}", kind.label())
     }
 }
 
@@ -4409,8 +4716,9 @@ mod tests {
 
     #[test]
     fn sftp_tab_title_shows_active_badge() {
-        assert_eq!(sftp_tab_title("web", 0), "SFTP · web");
-        assert_eq!(sftp_tab_title("web", 3), "SFTP · web (3)");
+        assert_eq!(files_tab_title("web", FilesKind::Sftp, 0), "SFTP · web");
+        assert_eq!(files_tab_title("web", FilesKind::Sftp, 3), "SFTP · web (3)");
+        assert_eq!(files_tab_title("olt", FilesKind::Ftp, 0), "FTP · olt");
     }
 
     #[test]

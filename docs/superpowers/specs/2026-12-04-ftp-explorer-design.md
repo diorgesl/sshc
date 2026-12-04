@@ -1,6 +1,6 @@
 # FTP Explorer — design
 
-**Status:** aguardando revisão
+**Status:** implementado (2026-12-04)
 **Data:** 2026-12-04
 **Contexto:** sshc 0.4.0 — cliente SSH multi-sessão em Rust/egui. Este documento
 descreve a primeira versão do navegador de arquivos FTP (FTP puro), reusando o
@@ -734,3 +734,19 @@ Cada fatia termina com `cargo test` verde e a anterior utilizável.
 - `crates/cli/src/main.rs` — rótulo `ftp`.
 - `README.md` — seção FTP, aviso e limitações.
 - `docs/superpowers/specs/2026-12-04-ftp-explorer-design.md` — este documento.
+
+## 13. Notas de implementação (2026-12-04)
+
+- O `Store::load_all_report` foi implementado; a GUI mostra o aviso e o CLI
+  imprime os arquivos ignorados.
+- `FilesTab` guarda `kind`, `caps` e `RemoteCredentials`; o backend é
+  `RemoteConnection`.
+- O diálogo FTP não guarda o `path` (a aba já o tem); o usuário efetivo do
+  diálogo é copiado para o clone de `Session` da aba para casar Keychain e
+  caminho salvo, sem alterar o TOML.
+- Cancelamento/falha de transferência fecham o stream de dados e reconectam o
+  controle; a v1 não envia `ABOR`, para não consumir respostas pendentes.
+- A listagem em FTP é feita no ator, então pedir uma listagem durante uma
+  transferência espera o job atual.
+- O smoke real (`SSHC_GUI_SMOKE=1` + pyftpdlib anônimo) conectou, listou e
+  mostrou a aba FTP; a suíte cobre o servidor próprio.

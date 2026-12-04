@@ -13,11 +13,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use sshc_core::Session;
-use sshc_net::sftp::{
-    local_dest, normalize_remote, ConflictDecision, ConflictPolicy, Direction, EntryKind,
-    JobOutcome, SftpCmd, SftpConnection, SftpEntry, SftpEvent,
+use sshc_core::{Protocol, Session};
+use sshc_net::ftp::FtpCredentials;
+use sshc_net::remote::{
+    ConflictDecision, ConflictPolicy, Direction, JobOutcome, RemoteCaps, RemoteCmd,
+    RemoteConnection, RemoteEntry, RemoteEvent, RemoteKind,
 };
+use sshc_net::sftp::{local_dest, normalize_remote};
 use sshc_net::Credentials;
 
 const ERROR: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
@@ -270,13 +272,51 @@ pub enum ConnState {
     Failed(String),
 }
 
+/// Backend do explorer. Fica na aba mesmo desconectado, para labels e
+/// capacidades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesKind {
+    Sftp,
+    Ftp,
+}
+
+impl FilesKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sftp => "SFTP",
+            Self::Ftp => "FTP",
+        }
+    }
+
+    pub fn caps(self) -> RemoteCaps {
+        match self {
+            Self::Sftp => sshc_net::remote::sftp_caps(),
+            Self::Ftp => sshc_net::remote::ftp_caps(),
+        }
+    }
+}
+
+/// Credenciais que abriram a aba, só em memória.
+#[derive(Debug, Clone)]
+pub enum RemoteCredentials {
+    Ssh(Credentials),
+    Ftp(FtpCredentials),
+}
+
+/// Erro de conexão da aba; `Auth` abre o diálogo certo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilesConnectError {
+    Auth(String),
+    Failed(String),
+}
+
 /// Estado persistido do explorador SFTP (`app_data_dir()/sftp.json`).
 ///
 /// `hidden` significa "mostrar ocultos" (dotfiles), igual ao checkbox da
 /// view: true exibe os arquivos que começam com ponto.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SftpState {
+pub struct FilesState {
     /// Mostrar arquivos ocultos (dotfiles).
     pub hidden: bool,
     /// Fração da largura ocupada pela pane local (0.25–0.75).
@@ -285,7 +325,7 @@ pub struct SftpState {
     pub paths: BTreeMap<String, SavedPath>,
 }
 
-impl Default for SftpState {
+impl Default for FilesState {
     fn default() -> Self {
         Self {
             hidden: true,
@@ -316,18 +356,18 @@ impl StateChanges {
 }
 
 /// Caminho do arquivo de estado no diretório de dados do app.
-pub fn sftp_state_path() -> PathBuf {
+pub fn files_state_path() -> PathBuf {
     sshc_core::cloud::app_data_dir().join("sftp.json")
 }
 
 /// Lê o estado do SFTP. Arquivo ausente ou corrompido devolve os padrões
 /// (mostrar ocultos, divisória no meio).
-pub fn load_sftp_state(path: &Path) -> SftpState {
-    let state: SftpState = std::fs::read(path)
+pub fn load_files_state(path: &Path) -> FilesState {
+    let state: FilesState = std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    SftpState {
+    FilesState {
         split: if state.split.is_finite() {
             state.split.clamp(SPLIT_MIN, SPLIT_MAX)
         } else {
@@ -338,7 +378,7 @@ pub fn load_sftp_state(path: &Path) -> SftpState {
 }
 
 /// Grava o estado de forma atômica (tmp + rename).
-pub fn save_sftp_state(path: &Path, state: &SftpState) -> anyhow::Result<()> {
+pub fn save_files_state(path: &Path, state: &FilesState) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -348,28 +388,28 @@ pub fn save_sftp_state(path: &Path, state: &SftpState) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Chave por sessão no estado e no Keychain: `host:porta:usuário`.
-pub fn session_path_key(session: &Session) -> String {
-    format!(
-        "{}:{}:{}",
-        session.host,
-        session.port,
-        session.user.as_deref().unwrap_or("")
-    )
+/// Chave por sessão no estado: `host:porta:usuário`; FTP ganha prefixo
+/// `ftp:` para não colidir com uma sessão SSH no mesmo host/porta.
+pub fn files_path_key(session: &Session) -> String {
+    let user = session.user.as_deref().unwrap_or("");
+    match session.protocol {
+        Protocol::Ftp => format!("ftp:{}:{}:{user}", session.host, session.port),
+        _ => format!("{}:{}:{user}", session.host, session.port),
+    }
 }
 
 /// Aplica o estado salvo numa aba que acabou de conectar. O layout (ocultos
 /// e divisória) é global; os caminhos são por sessão. A pane local só aceita
 /// o caminho salvo se ele ainda for um diretório. O remoto é listado; se o
 /// List falhar, `apply_listed` volta para o home com um aviso.
-pub fn apply_saved_paths(tab: &mut SftpTab, state: &SftpState, session: &Session) {
+pub fn apply_saved_paths(tab: &mut FilesTab, state: &FilesState, session: &Session) {
     tab.hidden = state.hidden;
     tab.split = if state.split.is_finite() {
         state.split.clamp(SPLIT_MIN, SPLIT_MAX)
     } else {
         0.5
     };
-    let Some(saved) = state.paths.get(&session_path_key(session)) else {
+    let Some(saved) = state.paths.get(&files_path_key(session)) else {
         return;
     };
     let saved_local = PathBuf::from(&saved.local);
@@ -399,7 +439,7 @@ pub fn apply_saved_paths(tab: &mut SftpTab, state: &SftpState, session: &Session
 
 /// O que a view pede ao App; o App aplica depois do painel central.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SftpAction {
+pub enum FilesAction {
     None,
     Reconnect,
     Disconnect,
@@ -421,7 +461,7 @@ pub enum Side {
 pub struct Entry<P> {
     pub name: String,
     pub path: P,
-    pub kind: EntryKind,
+    pub kind: RemoteKind,
     pub size: u64,
     /// Segundos desde a época Unix.
     pub modified: Option<u32>,
@@ -495,10 +535,13 @@ impl<P> PaneState<P> {
 }
 
 /// Estado de uma aba SFTP. A sessão em si fica no Tab do main.rs.
-pub struct SftpTab {
-    pub conn: Option<SftpConnection>,
+pub struct FilesTab {
+    pub kind: FilesKind,
+    pub conn: Option<RemoteConnection>,
     /// Credenciais usadas na conexão (ficam só na memória, para reconectar).
-    pub creds: Option<Credentials>,
+    pub creds: Option<RemoteCredentials>,
+    /// O que este backend sabe fazer (chmod, `~`, jobs simultâneos).
+    pub caps: RemoteCaps,
     pub state: ConnState,
     /// Aviso do handshake (host key aprendida / compatibilidade legada).
     pub note: Option<String>,
@@ -556,10 +599,22 @@ pub struct SftpTab {
     last_confirmed_remote: Option<String>,
 }
 
-impl SftpTab {
+impl FilesTab {
+    /// Aba SFTP (nascida de uma sessão SSH).
     pub fn connecting(creds: Option<Credentials>) -> Self {
+        Self::new(FilesKind::Sftp, creds.map(RemoteCredentials::Ssh))
+    }
+
+    /// Aba FTP (nascida de uma sessão FTP).
+    pub fn connecting_ftp(creds: Option<FtpCredentials>) -> Self {
+        Self::new(FilesKind::Ftp, creds.map(RemoteCredentials::Ftp))
+    }
+
+    fn new(kind: FilesKind, creds: Option<RemoteCredentials>) -> Self {
         let home = home_dir();
         let mut tab = Self {
+            kind,
+            caps: kind.caps(),
             conn: None,
             creds,
             state: ConnState::Connecting,
@@ -716,7 +771,7 @@ impl SftpTab {
         let conn = self.conn.as_ref().expect("conexão checada");
         self.list_id = Some(id);
         self.remote.listing = Listing::Loading;
-        if !conn.send(SftpCmd::List { id, path }) {
+        if !conn.send(RemoteCmd::List { id, path }) {
             self.list_id = None;
             self.remote.listing = Listing::Error("conexão encerrada".to_string());
         }
@@ -737,7 +792,7 @@ impl SftpTab {
         &mut self,
         id: u64,
         path: String,
-        result: std::result::Result<Vec<SftpEntry>, String>,
+        result: std::result::Result<Vec<RemoteEntry>, String>,
     ) {
         if self.list_id != Some(id) {
             return;
@@ -773,9 +828,9 @@ impl SftpTab {
     }
 
     /// Processa um evento do ator. Devolve true quando a conexão encerrou.
-    pub fn handle_event(&mut self, event: SftpEvent) -> bool {
+    pub fn handle_event(&mut self, event: RemoteEvent) -> bool {
         match event {
-            SftpEvent::Listed { id, path, result } => {
+            RemoteEvent::Listed { id, path, result } => {
                 // Um List de edição (stat) não alimenta a listagem da pane.
                 if self.handle_edit_stat_listed(id, &result) {
                     return false;
@@ -783,7 +838,7 @@ impl SftpTab {
                 self.apply_listed(id, path, result);
                 false
             }
-            SftpEvent::JobStarted {
+            RemoteEvent::JobStarted {
                 id,
                 items_total,
                 bytes_total,
@@ -800,7 +855,7 @@ impl SftpTab {
                 }
                 false
             }
-            SftpEvent::JobProgress {
+            RemoteEvent::JobProgress {
                 id,
                 items_done,
                 bytes_done,
@@ -816,11 +871,11 @@ impl SftpTab {
                 }
                 false
             }
-            SftpEvent::JobDone { id, outcome } => {
+            RemoteEvent::JobDone { id, outcome } => {
                 self.finish_job(id, outcome);
                 false
             }
-            SftpEvent::Conflict {
+            RemoteEvent::Conflict {
                 id,
                 direction,
                 source,
@@ -842,11 +897,11 @@ impl SftpTab {
                 }
                 false
             }
-            SftpEvent::OpDone { id, result } => {
+            RemoteEvent::OpDone { id, result } => {
                 self.finish_op(id, result);
                 false
             }
-            SftpEvent::Closed { reason } => {
+            RemoteEvent::Closed { reason } => {
                 self.on_closed(reason);
                 true
             }
@@ -1001,7 +1056,7 @@ impl SftpTab {
         }
         let job_id = self.alloc_id();
         let sent = self.conn.as_ref().is_some_and(|conn| {
-            conn.send(SftpCmd::Download {
+            conn.send(RemoteCmd::Download {
                 job_id,
                 sources: vec![remote.clone()],
                 dest: parent.clone(),
@@ -1196,7 +1251,7 @@ impl SftpTab {
     /// conexão, marca o job como cancelado para ignorar um JobDone atrasado.
     fn cancel_edit_upload(&mut self, job_id: u64) {
         if let Some(conn) = &self.conn {
-            let _ = conn.send(SftpCmd::Cancel { job_id });
+            let _ = conn.send(RemoteCmd::Cancel { job_id });
         }
         if let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id) {
             if job.state.is_active() {
@@ -1309,7 +1364,7 @@ impl SftpTab {
         }
         let list_id = self.alloc_id();
         let sent = self.conn.as_ref().is_some_and(|conn| {
-            conn.send(SftpCmd::List {
+            conn.send(RemoteCmd::List {
                 id: list_id,
                 path: parent,
             })
@@ -1334,7 +1389,7 @@ impl SftpTab {
     fn handle_edit_stat_listed(
         &mut self,
         id: u64,
-        result: &std::result::Result<Vec<SftpEntry>, String>,
+        result: &std::result::Result<Vec<RemoteEntry>, String>,
     ) -> bool {
         let Some(position) = self
             .pending_edit_stats
@@ -1420,7 +1475,7 @@ impl SftpTab {
         }
         let job_id = self.alloc_id();
         let sent = self.conn.as_ref().is_some_and(|conn| {
-            conn.send(SftpCmd::Upload {
+            conn.send(RemoteCmd::Upload {
                 job_id,
                 sources: vec![local.clone()],
                 dest: parent.clone(),
@@ -1630,13 +1685,13 @@ impl SftpTab {
         let id = self.alloc_id();
         let conn = self.conn.as_ref().expect("conexão checada");
         let sent = match &retry {
-            RetrySpec::Download { sources, dest } => conn.send(SftpCmd::Download {
+            RetrySpec::Download { sources, dest } => conn.send(RemoteCmd::Download {
                 job_id: id,
                 sources: sources.clone(),
                 dest: dest.clone(),
                 policy: ConflictPolicy::Ask,
             }),
-            RetrySpec::Upload { sources, dest } => conn.send(SftpCmd::Upload {
+            RetrySpec::Upload { sources, dest } => conn.send(RemoteCmd::Upload {
                 job_id: id,
                 sources: sources.clone(),
                 dest: dest.clone(),
@@ -1710,7 +1765,7 @@ impl SftpTab {
             self.status = Some("sem conexão".to_string());
             return;
         };
-        let _ = conn.send(SftpCmd::Cancel { job_id: id });
+        let _ = conn.send(RemoteCmd::Cancel { job_id: id });
     }
 
     pub fn queued_jobs(&self) -> usize {
@@ -1778,6 +1833,10 @@ impl SftpTab {
 
     /// Abre o diálogo de permissões para a seleção remota.
     pub fn request_permissions(&mut self) {
+        if !self.caps.chmod {
+            self.status = Some("FTP não suporta permissões".to_string());
+            return;
+        }
         let Some((groups, mode, is_dir)) = permissions_for_selection(&self.remote) else {
             self.status = Some("selecione itens remotos".to_string());
             return;
@@ -1838,7 +1897,7 @@ impl SftpTab {
             let sent = self
                 .conn
                 .as_ref()
-                .is_some_and(|conn| conn.send(SftpCmd::Mkdir { id, path }));
+                .is_some_and(|conn| conn.send(RemoteCmd::Mkdir { id, path }));
             if !sent {
                 self.status = Some("sem conexão".to_string());
                 return;
@@ -1880,7 +1939,7 @@ impl SftpTab {
         let sent = self
             .conn
             .as_ref()
-            .is_some_and(|conn| conn.send(SftpCmd::Rename { id, from, to }));
+            .is_some_and(|conn| conn.send(RemoteCmd::Rename { id, from, to }));
         if !sent {
             self.status = Some("sem conexão".to_string());
             return;
@@ -1905,7 +1964,7 @@ impl SftpTab {
         if remote {
             let id = self.alloc_id();
             let sent = self.conn.as_ref().is_some_and(|conn| {
-                conn.send(SftpCmd::Delete {
+                conn.send(RemoteCmd::Delete {
                     id,
                     paths: paths.to_vec(),
                     recursive: true,
@@ -1949,7 +2008,7 @@ impl SftpTab {
         let sent = self
             .conn
             .as_ref()
-            .is_some_and(|conn| conn.send(SftpCmd::Chmod { id, paths, mode }));
+            .is_some_and(|conn| conn.send(RemoteCmd::Chmod { id, paths, mode }));
         if !sent {
             self.status = Some("sem conexão".to_string());
             return;
@@ -2036,7 +2095,7 @@ impl SftpTab {
         };
         self.conflict_apply_all = false;
         if let Some(conn) = &self.conn {
-            let _ = conn.send(SftpCmd::ResolveConflict {
+            let _ = conn.send(RemoteCmd::ResolveConflict {
                 job_id,
                 decision,
                 apply_all,
@@ -2210,7 +2269,7 @@ fn permissions_for_selection(
     Some((
         groups,
         if mixed { None } else { first_mode },
-        selected[0].kind == EntryKind::Dir,
+        selected[0].kind == RemoteKind::Dir,
     ))
 }
 
@@ -2262,8 +2321,8 @@ fn dropped_local_files(ui: &egui::Ui) -> Vec<PathBuf> {
 #[allow(clippy::ptr_arg)]
 pub fn sort_entries<P>(entries: &mut Vec<Entry<P>>) {
     entries.sort_by(|left, right| {
-        let left_dir = left.kind == EntryKind::Dir;
-        let right_dir = right.kind == EntryKind::Dir;
+        let left_dir = left.kind == RemoteKind::Dir;
+        let right_dir = right.kind == RemoteKind::Dir;
         right_dir
             .cmp(&left_dir)
             .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
@@ -2333,9 +2392,6 @@ pub fn valid_entry_name(name: &str) -> bool {
 /// Nome de entrada local. Além das regras remotas, recusa "\" e, no
 /// Windows, prefixos de unidade (ex.: "C:x") para não escapar do cwd.
 pub fn valid_local_entry_name(name: &str) -> bool {
-    if !valid_entry_name(name) || name.contains('\\') {
-        return false;
-    }
     #[cfg(windows)]
     {
         let bytes = name.as_bytes();
@@ -2343,7 +2399,7 @@ pub fn valid_local_entry_name(name: &str) -> bool {
             return false;
         }
     }
-    true
+    valid_entry_name(name) && !name.contains('\\')
 }
 
 /// Permissões no formato ls (rwx). Bits especiais não são exibidos.
@@ -2419,15 +2475,15 @@ fn read_local(path: &Path) -> Listing<PathBuf> {
         };
         let file_type = metadata.file_type();
         let kind = if file_type.is_dir() {
-            EntryKind::Dir
+            RemoteKind::Dir
         } else if file_type.is_file() {
-            EntryKind::File
+            RemoteKind::File
         } else if file_type.is_symlink() {
-            EntryKind::Symlink
+            RemoteKind::Symlink
         } else {
-            EntryKind::Other
+            RemoteKind::Other
         };
-        let link_target = if kind == EntryKind::Symlink {
+        let link_target = if kind == RemoteKind::Symlink {
             std::fs::read_link(&path)
                 .ok()
                 .map(|target| target.to_string_lossy().into_owned())
@@ -2448,7 +2504,7 @@ fn read_local(path: &Path) -> Listing<PathBuf> {
     Listing::Ready(entries)
 }
 
-fn entry_from_sftp(entry: SftpEntry) -> Entry<String> {
+fn entry_from_sftp(entry: RemoteEntry) -> Entry<String> {
     Entry {
         name: entry.name,
         path: entry.path,
@@ -2547,7 +2603,10 @@ fn remote_parent(path: &str) -> Option<String> {
     }
 }
 
-fn resolve_remote_input(input: &str, home: Option<&str>) -> Option<String> {
+fn resolve_remote_input(input: &str, home: Option<&str>, kind: FilesKind) -> Option<String> {
+    if kind == FilesKind::Ftp && input.trim().starts_with('~') {
+        return None;
+    }
     let valid = validate_remote_input(input)?;
     let expanded = if valid == "~" {
         home?.to_string()
@@ -2760,7 +2819,7 @@ fn edit_key(session: &Session) -> String {
 }
 
 /// Caminho local da cópia de remote em root/key/caminho relativo.
-/// Reusa a proteção contra travessia de sshc_net::sftp::local_dest.
+/// Reusa a proteção contra travessia de sshc_net::files::local_dest.
 pub fn edit_temp_path(root: &Path, key: &str, remote: &str) -> anyhow::Result<PathBuf> {
     if key.is_empty() || !valid_local_entry_name(key) {
         anyhow::bail!("chave de edição inválida: {key:?}");
@@ -2783,7 +2842,7 @@ pub fn changed_since(
 
 /// Algum item da listagem remota conflita com o snapshot da edição? Um
 /// arquivo que sumiu do servidor conta como mudança.
-fn remote_changed(entries: &[SftpEntry], edit: &EditedFile) -> bool {
+fn remote_changed(entries: &[RemoteEntry], edit: &EditedFile) -> bool {
     match entries.iter().find(|entry| entry.path == edit.remote) {
         Some(entry) => changed_since(
             entry.size,
@@ -3038,20 +3097,26 @@ fn row_rect_in_viewport(
 }
 
 /// Cabeçalho da aba: nome, endpoint, estado e ações.
-pub fn sftp_view(
+pub fn files_view(
     ui: &mut egui::Ui,
-    tab: &mut SftpTab,
+    tab: &mut FilesTab,
     session: &Session,
     app_modal_open: bool,
-) -> SftpAction {
-    let mut action = SftpAction::None;
+) -> FilesAction {
+    let mut action = FilesAction::None;
     // Com qualquer diálogo aberto as teclas da pane não podem agir por baixo.
     let keyboard_blocked = app_modal_open || tab.has_modal();
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.heading(&session.name);
-        ui.label(egui::RichText::new(session.endpoint()).weak());
+        ui.label(
+            egui::RichText::new(format!("{} · {}", tab.kind.label(), session.endpoint())).weak(),
+        );
+        if tab.kind == FilesKind::Ftp {
+            ui.label(egui::RichText::new("sem criptografia").color(WARN).small())
+                .on_hover_text("FTP puro: a senha trafega em claro");
+        }
         match &tab.state {
             ConnState::Connecting => {
                 ui.spinner();
@@ -3070,22 +3135,22 @@ pub fn sftp_view(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
             if ui.button("Fechar").clicked() {
-                action = SftpAction::Close;
+                action = FilesAction::Close;
             }
             match &tab.state {
                 ConnState::Connected => {
                     if ui.button("Desconectar").clicked() {
-                        action = SftpAction::Disconnect;
+                        action = FilesAction::Disconnect;
                     }
                 }
                 ConnState::Closed(_) | ConnState::Failed(_) => {
                     if ui.button("Reconectar").clicked() {
-                        action = SftpAction::Reconnect;
+                        action = FilesAction::Reconnect;
                     }
                     if matches!(tab.state, ConnState::Failed(_))
                         && ui.button("Informar senha…").clicked()
                     {
-                        action = SftpAction::NeedAuth;
+                        action = FilesAction::NeedAuth;
                     }
                 }
                 ConnState::Connecting => {}
@@ -3215,6 +3280,7 @@ pub fn sftp_view(
                                 ui,
                                 &mut tab.remote,
                                 tab.hidden,
+                                tab.kind,
                                 remote_home.as_deref(),
                                 remote_note,
                                 &mut tab.focus,
@@ -3287,7 +3353,7 @@ pub fn sftp_view(
 }
 
 /// Copia os caminhos da seleção como texto (um por linha).
-fn copy_paths_text(ui: &egui::Ui, tab: &mut SftpTab, side: Side) {
+fn copy_paths_text(ui: &egui::Ui, tab: &mut FilesTab, side: Side) {
     let text = match side {
         Side::Local => selected_local_paths(&tab.local)
             .iter()
@@ -3305,7 +3371,7 @@ fn copy_paths_text(ui: &egui::Ui, tab: &mut SftpTab, side: Side) {
 }
 
 /// Enviar…: seletor nativo de arquivos ou de pasta, com o cwd local.
-fn pick_upload(tab: &mut SftpTab, folder: bool) {
+fn pick_upload(tab: &mut FilesTab, folder: bool) {
     if tab.conn.is_none() {
         tab.status = Some("sem conexão".to_string());
         return;
@@ -3326,7 +3392,7 @@ fn pick_upload(tab: &mut SftpTab, folder: bool) {
 }
 
 /// Baixar para…: seletor nativo de pasta, com o cwd local como padrão.
-fn pick_download_to(tab: &mut SftpTab) {
+fn pick_download_to(tab: &mut FilesTab) {
     let sources = selected_remote_paths(&tab.remote);
     if sources.is_empty() {
         tab.status = Some("selecione itens para baixar".to_string());
@@ -3345,7 +3411,7 @@ fn pick_download_to(tab: &mut SftpTab) {
 /// Lista sempre visível dos arquivos em edição. Arquivos dirty têm o envio
 /// de volta; todos podem ser reabertos ou descartados (o descarte é a saída
 /// para uma cópia limpa que não é mais necessária). Nunca envia sozinho.
-fn edits_panel(ui: &mut egui::Ui, tab: &mut SftpTab) {
+fn edits_panel(ui: &mut egui::Ui, tab: &mut FilesTab) {
     if tab.edits.is_empty() {
         return;
     }
@@ -3450,7 +3516,7 @@ fn remote_snapshot(state: &PaneState<String>, remote: &str) -> (u64, Option<u32>
 }
 
 /// Painel colapsável de transferências no rodapé.
-fn queue_panel(ui: &mut egui::Ui, tab: &mut SftpTab) {
+fn queue_panel(ui: &mut egui::Ui, tab: &mut FilesTab) {
     let mut cancel = None;
     let mut retry = None;
     let mut toggle = false;
@@ -3581,7 +3647,7 @@ fn queue_panel(ui: &mut egui::Ui, tab: &mut SftpTab) {
     }
 }
 
-fn footer(ui: &mut egui::Ui, tab: &mut SftpTab) {
+fn footer(ui: &mut egui::Ui, tab: &mut FilesTab) {
     ui.horizontal(|ui| {
         let local_count = match &tab.local.listing {
             Listing::Ready(entries) => {
@@ -3621,28 +3687,28 @@ fn footer(ui: &mut egui::Ui, tab: &mut SftpTab) {
 
 /// Modais da aba SFTP: confirmações, diálogos de operação e conflito.
 /// Um modal por vez: confirmação > diálogo > conflito.
-pub fn sftp_modals(ctx: &egui::Context, tab: &mut SftpTab) -> SftpAction {
+pub fn files_modals(ctx: &egui::Context, tab: &mut FilesTab) -> FilesAction {
     if let Some(confirm) = tab.confirm.clone() {
         return confirm_modal(ctx, tab, confirm);
     }
     if tab.file_dialog.is_some() {
         file_dialog_modal(ctx, tab);
-        return SftpAction::None;
+        return FilesAction::None;
     }
     conflict_modal(ctx, tab);
-    SftpAction::None
+    FilesAction::None
 }
 
-fn confirm_modal(ctx: &egui::Context, tab: &mut SftpTab, confirm: Confirm) -> SftpAction {
+fn confirm_modal(ctx: &egui::Context, tab: &mut FilesTab, confirm: Confirm) -> FilesAction {
     match confirm {
         Confirm::CloseTab { id } => close_confirm_modal(ctx, tab, id),
         Confirm::Delete { remote, paths } => {
             delete_confirm_modal(ctx, tab, remote, &paths);
-            SftpAction::None
+            FilesAction::None
         }
         Confirm::OverwriteRemote { edit } => {
             overwrite_remote_modal(ctx, tab, edit);
-            SftpAction::None
+            FilesAction::None
         }
     }
 }
@@ -3667,7 +3733,7 @@ fn close_confirm_message(active_jobs: usize, dirty_edits: usize) -> String {
     message
 }
 
-fn close_confirm_modal(ctx: &egui::Context, tab: &mut SftpTab, id: u64) -> SftpAction {
+fn close_confirm_modal(ctx: &egui::Context, tab: &mut FilesTab, id: u64) -> FilesAction {
     let mut confirmed = false;
     let mut cancelled = false;
     let message = close_confirm_message(tab.active_jobs(), tab.dirty_edits());
@@ -3688,12 +3754,12 @@ fn close_confirm_modal(ctx: &egui::Context, tab: &mut SftpTab, id: u64) -> SftpA
     });
     if confirmed {
         tab.confirm = None;
-        SftpAction::CloseConfirmed(id)
+        FilesAction::CloseConfirmed(id)
     } else {
         if cancelled {
             tab.confirm = None;
         }
-        SftpAction::None
+        FilesAction::None
     }
 }
 
@@ -3709,7 +3775,7 @@ fn delete_display_name(remote: bool, path: &str) -> String {
     }
 }
 
-fn delete_confirm_modal(ctx: &egui::Context, tab: &mut SftpTab, remote: bool, paths: &[String]) {
+fn delete_confirm_modal(ctx: &egui::Context, tab: &mut FilesTab, remote: bool, paths: &[String]) {
     let mut confirmed = false;
     let mut cancelled = false;
     egui::Modal::new(egui::Id::new("sftp-delete")).show(ctx, |ui| {
@@ -3751,7 +3817,7 @@ fn delete_confirm_modal(ctx: &egui::Context, tab: &mut SftpTab, remote: bool, pa
 }
 
 /// Confirmação da Task 13: o envio de volta sobrescreve o remoto.
-fn overwrite_remote_modal(ctx: &egui::Context, tab: &mut SftpTab, edit: usize) {
+fn overwrite_remote_modal(ctx: &egui::Context, tab: &mut FilesTab, edit: usize) {
     let mut confirmed = false;
     let mut cancelled = false;
     egui::Modal::new(egui::Id::new("sftp-overwrite-remote")).show(ctx, |ui| {
@@ -3780,7 +3846,7 @@ fn overwrite_remote_modal(ctx: &egui::Context, tab: &mut SftpTab, edit: usize) {
     }
 }
 
-fn file_dialog_modal(ctx: &egui::Context, tab: &mut SftpTab) {
+fn file_dialog_modal(ctx: &egui::Context, tab: &mut FilesTab) {
     let Some(dialog) = tab.file_dialog.take() else {
         return;
     };
@@ -3800,7 +3866,7 @@ fn file_dialog_modal(ctx: &egui::Context, tab: &mut SftpTab) {
 
 fn new_folder_modal(
     ctx: &egui::Context,
-    tab: &mut SftpTab,
+    tab: &mut FilesTab,
     mut dialog: NewFolderDialog,
 ) -> Option<NewFolderDialog> {
     let mut submit = false;
@@ -3879,7 +3945,7 @@ fn permission_bit(ui: &mut egui::Ui, mode: &mut u32, mask: u32, label: &str) -> 
 
 fn permissions_modal(
     ctx: &egui::Context,
-    tab: &mut SftpTab,
+    tab: &mut FilesTab,
     mut dialog: PermissionsDialog,
 ) -> Option<PermissionsDialog> {
     let mut apply = None;
@@ -3964,7 +4030,7 @@ fn permissions_modal(
     Some(dialog)
 }
 
-fn conflict_modal(ctx: &egui::Context, tab: &mut SftpTab) {
+fn conflict_modal(ctx: &egui::Context, tab: &mut FilesTab) {
     let Some(prompt) = tab.conflicts.first().cloned() else {
         return;
     };
@@ -4023,6 +4089,7 @@ fn pane_menu<P>(
     side: Side,
     selected: &BTreeSet<String>,
     entries: &[Entry<P>],
+    can_chmod: bool,
 ) -> Option<MenuAction> {
     let mut action = None;
     let has_selection = !selected.is_empty();
@@ -4037,7 +4104,7 @@ fn pane_menu<P>(
             let editable = single.as_deref().is_some_and(|name| {
                 entries
                     .iter()
-                    .any(|entry| entry.name == name && entry.kind != EntryKind::Dir)
+                    .any(|entry| entry.name == name && entry.kind != RemoteKind::Dir)
             });
             if ui
                 .add_enabled(editable, egui::Button::new("Editar"))
@@ -4065,9 +4132,10 @@ fn pane_menu<P>(
                 action = single.clone().map(MenuAction::Rename);
                 ui.close();
             }
-            if ui
-                .add_enabled(has_selection, egui::Button::new("Permissões…"))
-                .clicked()
+            if can_chmod
+                && ui
+                    .add_enabled(has_selection, egui::Button::new("Permissões…"))
+                    .clicked()
             {
                 action = Some(MenuAction::Permissions);
                 ui.close();
@@ -4170,20 +4238,25 @@ fn pane_menu<P>(
 }
 
 /// Abre o menu da pane com a listagem atual (vazia se ainda não pronta).
-fn menu_for_state<P>(ui: &mut egui::Ui, side: Side, state: &PaneState<P>) -> Option<MenuAction> {
+fn menu_for_state<P>(
+    ui: &mut egui::Ui,
+    side: Side,
+    state: &PaneState<P>,
+    can_chmod: bool,
+) -> Option<MenuAction> {
     let entries: &[Entry<P>] = match &state.listing {
         Listing::Ready(entries) => entries,
         _ => &[],
     };
-    pane_menu(ui, side, &state.selected, entries)
+    pane_menu(ui, side, &state.selected, entries, can_chmod)
 }
 
 fn apply_local_menu(state: &mut PaneState<PathBuf>, menu: MenuAction) -> PaneAction {
     match menu {
         MenuAction::Open(name) => match entry_by_name(state, &name) {
             Some(entry)
-                if entry.kind == EntryKind::Dir
-                    || (entry.kind == EntryKind::Symlink && entry.path.is_dir()) =>
+                if entry.kind == RemoteKind::Dir
+                    || (entry.kind == RemoteKind::Symlink && entry.path.is_dir()) =>
             {
                 PaneAction::NavigateLocal(entry.path.clone())
             }
@@ -4209,7 +4282,7 @@ fn apply_local_menu(state: &mut PaneState<PathBuf>, menu: MenuAction) -> PaneAct
 fn apply_remote_menu(state: &mut PaneState<String>, menu: MenuAction) -> PaneAction {
     match menu {
         MenuAction::Open(name) => match entry_by_name(state, &name) {
-            Some(entry) if entry.kind == EntryKind::Dir => {
+            Some(entry) if entry.kind == RemoteKind::Dir => {
                 PaneAction::NavigateRemote(entry.path.clone())
             }
             Some(entry) => PaneAction::EditRemote(entry.path.clone()),
@@ -4377,7 +4450,8 @@ fn local_pane(
             *focus = Side::Local;
             action = PaneAction::CopyPath(Side::Local);
         }
-        let menu_response = ui.menu_button("☰", |ui| menu_for_state(ui, Side::Local, state));
+        let menu_response =
+            ui.menu_button("☰", |ui| menu_for_state(ui, Side::Local, state, false));
         let _ = menu_response.response.on_hover_text("menu da pane");
         if let Some(menu) = menu_response.inner.flatten() {
             *focus = Side::Local;
@@ -4411,6 +4485,7 @@ fn local_pane(
         Side::Local,
         focus,
         keyboard_blocked,
+        false,
         |entry| entry.path.clone(),
     ) {
         ListAction::None => {}
@@ -4425,8 +4500,8 @@ fn local_pane(
         }
         ListAction::Open(position) => {
             if let Some(entry) = entry_by_visible(state, hidden, position) {
-                if entry.kind == EntryKind::Dir
-                    || (entry.kind == EntryKind::Symlink && entry.path.is_dir())
+                if entry.kind == RemoteKind::Dir
+                    || (entry.kind == RemoteKind::Symlink && entry.path.is_dir())
                 {
                     action = PaneAction::NavigateLocal(entry.path.clone());
                 } else {
@@ -4491,10 +4566,12 @@ fn local_pane(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remote_pane(
     ui: &mut egui::Ui,
     state: &mut PaneState<String>,
     hidden: bool,
+    kind: FilesKind,
     home: Option<&str>,
     connection_note: Option<&str>,
     focus: &mut Side,
@@ -4507,7 +4584,16 @@ fn remote_pane(
     });
 
     let Some(connection_note) = connection_note else {
-        return remote_connected_pane(ui, state, hidden, home, focus, keyboard_blocked, action);
+        return remote_connected_pane(
+            ui,
+            state,
+            hidden,
+            kind,
+            home,
+            focus,
+            keyboard_blocked,
+            action,
+        );
     };
 
     ui.label(egui::RichText::new(connection_note).weak());
@@ -4532,10 +4618,12 @@ fn remote_pane(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remote_connected_pane(
     ui: &mut egui::Ui,
     state: &mut PaneState<String>,
     hidden: bool,
+    kind: FilesKind,
     home: Option<&str>,
     focus: &mut Side,
     keyboard_blocked: bool,
@@ -4578,14 +4666,19 @@ fn remote_connected_pane(
             state.edit = None;
         }
         if let Some(input) = submit {
-            match resolve_remote_input(&input, home) {
+            match resolve_remote_input(&input, home, kind) {
                 Some(path) => {
                     state.edit = None;
                     action = PaneAction::NavigateRemote(path);
                 }
                 None => {
                     if let Some(edit) = state.edit.as_mut() {
-                        edit.error = Some("informe /, ~ ou ~/…".to_string());
+                        edit.error =
+                            Some(if kind == FilesKind::Ftp && input.trim().starts_with('~') {
+                                "FTP não expande ~".to_string()
+                            } else {
+                                "informe /, ~ ou ~/…".to_string()
+                            });
                     }
                 }
             }
@@ -4663,7 +4756,9 @@ fn remote_connected_pane(
             *focus = Side::Remote;
             action = PaneAction::CopyPath(Side::Remote);
         }
-        let menu_response = ui.menu_button("☰", |ui| menu_for_state(ui, Side::Remote, state));
+        let menu_response = ui.menu_button("☰", |ui| {
+            menu_for_state(ui, Side::Remote, state, kind == FilesKind::Sftp)
+        });
         let _ = menu_response.response.on_hover_text("menu da pane");
         if let Some(menu) = menu_response.inner.flatten() {
             *focus = Side::Remote;
@@ -4697,6 +4792,7 @@ fn remote_connected_pane(
         Side::Remote,
         focus,
         keyboard_blocked,
+        kind == FilesKind::Sftp,
         |entry| entry.path.clone(),
     ) {
         ListAction::None => {}
@@ -4711,7 +4807,7 @@ fn remote_connected_pane(
         }
         ListAction::Open(position) => {
             if let Some(entry) = entry_by_visible(state, hidden, position) {
-                if entry.kind == EntryKind::Dir {
+                if entry.kind == RemoteKind::Dir {
                     action = PaneAction::NavigateRemote(entry.path.clone());
                 } else {
                     action = PaneAction::EditRemote(entry.path.clone());
@@ -4795,6 +4891,7 @@ fn start_path_edit<P>(state: &mut PaneState<P>, input: String) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_view<P: Clone, D: Clone>(
     ui: &mut egui::Ui,
     state: &mut PaneState<P>,
@@ -4802,6 +4899,7 @@ fn list_view<P: Clone, D: Clone>(
     side: Side,
     focus: &mut Side,
     keyboard_blocked: bool,
+    can_chmod: bool,
     folder_dest: impl Fn(&Entry<P>) -> D,
 ) -> ListAction<D> {
     let is_remote = side == Side::Remote;
@@ -4865,7 +4963,7 @@ fn list_view<P: Clone, D: Clone>(
         );
         let mut menu = None;
         response.context_menu(|ui| {
-            menu = pane_menu(ui, side, selected, entries);
+            menu = pane_menu(ui, side, selected, entries, can_chmod);
         });
         return menu.map(ListAction::Menu).unwrap_or(ListAction::None);
     }
@@ -5065,7 +5163,7 @@ fn list_view<P: Clone, D: Clone>(
                     }
                 }
                 response.context_menu(|ui| {
-                    row_menu = pane_menu(ui, side, selected, entries);
+                    row_menu = pane_menu(ui, side, selected, entries, can_chmod);
                 });
                 if let Some(menu) = row_menu {
                     action = ListAction::Menu(menu);
@@ -5078,13 +5176,13 @@ fn list_view<P: Clone, D: Clone>(
                 let weak_color = ui.visuals().weak_text_color();
                 if !editing {
                     let icon = match entry.kind {
-                        EntryKind::Dir => "📁",
-                        EntryKind::File => "📄",
-                        EntryKind::Symlink => "🔗",
-                        EntryKind::Other => "•",
+                        RemoteKind::Dir => "📁",
+                        RemoteKind::File => "📄",
+                        RemoteKind::Symlink => "🔗",
+                        RemoteKind::Other => "•",
                     };
                     let name = match (&entry.link_target, entry.kind) {
-                        (Some(target), EntryKind::Symlink) => {
+                        (Some(target), RemoteKind::Symlink) => {
                             format!("{icon} {} → {target}", entry.name)
                         }
                         _ => format!("{icon} {}", entry.name),
@@ -5100,7 +5198,7 @@ fn list_view<P: Clone, D: Clone>(
                 }
                 x += columns.name;
 
-                let size = if entry.kind == EntryKind::Dir {
+                let size = if entry.kind == RemoteKind::Dir {
                     "—".to_string()
                 } else {
                     human_size(entry.size)
@@ -5126,7 +5224,7 @@ fn list_view<P: Clone, D: Clone>(
                 if is_remote {
                     let mode = entry
                         .mode
-                        .map(|mode| mode_string(mode, entry.kind == EntryKind::Dir))
+                        .map(|mode| mode_string(mode, entry.kind == RemoteKind::Dir))
                         .unwrap_or_else(|| "—".to_string());
                     painter.text(
                         egui::pos2(x, rect.center().y),
@@ -5138,13 +5236,13 @@ fn list_view<P: Clone, D: Clone>(
                 }
 
                 if let Some(clip) = response.dnd_release_payload::<Clip>() {
-                    let folder = (entry.kind == EntryKind::Dir).then(|| folder_dest(entry));
+                    let folder = (entry.kind == RemoteKind::Dir).then(|| folder_dest(entry));
                     action = ListAction::Drop {
                         folder,
                         clip: (*clip).clone(),
                     };
                 } else if is_remote && !os_files.is_empty() && response.contains_pointer() {
-                    let folder = (entry.kind == EntryKind::Dir).then(|| folder_dest(entry));
+                    let folder = (entry.kind == RemoteKind::Dir).then(|| folder_dest(entry));
                     action = ListAction::OsDrop {
                         folder,
                         sources: os_files.clone(),
@@ -5203,7 +5301,7 @@ fn list_view<P: Clone, D: Clone>(
                         Side::Local => "Enviar",
                         Side::Remote => "Baixar",
                     };
-                    let destination = if entry.kind == EntryKind::Dir {
+                    let destination = if entry.kind == RemoteKind::Dir {
                         "a pasta".to_string()
                     } else {
                         "a pane".to_string()
@@ -5331,7 +5429,7 @@ fn paint_header(ui: &mut egui::Ui, width: f32, columns: &Columns) {
 mod tests {
     use super::*;
 
-    fn entry(name: &str, kind: EntryKind) -> Entry<String> {
+    fn entry(name: &str, kind: RemoteKind) -> Entry<String> {
         Entry {
             name: name.to_string(),
             path: format!("/{name}"),
@@ -5350,9 +5448,9 @@ mod tests {
     #[test]
     fn sort_puts_dirs_first_case_insensitive() {
         let mut v = vec![
-            entry("zeta.txt", EntryKind::File),
-            entry("Alfa", EntryKind::Dir),
-            entry("beta", EntryKind::File),
+            entry("zeta.txt", RemoteKind::File),
+            entry("Alfa", RemoteKind::Dir),
+            entry("beta", RemoteKind::File),
         ];
         sort_entries(&mut v);
         assert_eq!(names(&v), vec!["Alfa", "beta", "zeta.txt"]);
@@ -5404,9 +5502,9 @@ mod tests {
     #[test]
     fn hidden_and_filter_affect_only_visibility() {
         let entries = vec![
-            entry(".oculto", EntryKind::File),
-            entry("Alfa.txt", EntryKind::File),
-            entry("Beta", EntryKind::Dir),
+            entry(".oculto", RemoteKind::File),
+            entry("Alfa.txt", RemoteKind::File),
+            entry("Beta", RemoteKind::Dir),
         ];
         let without_hidden = visible_indices(&entries, "", false);
         assert_eq!(without_hidden, vec![1, 2]);
@@ -5438,7 +5536,7 @@ mod tests {
     fn navigate_local_clears_filter_and_selection() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("arquivo.txt"), b"x").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.local.filter = "zzz".to_string();
         tab.local.selected.insert("arquivo.txt".to_string());
         tab.local.anchor = Some(0);
@@ -5451,7 +5549,7 @@ mod tests {
 
     #[test]
     fn listed_updates_remote_cwd_and_clears_selection() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.remote.cwd = "/tmp".to_string();
         tab.remote.listing = Listing::Loading;
         tab.remote.selected.insert("velho".to_string());
@@ -5460,10 +5558,10 @@ mod tests {
         tab.apply_listed(
             7,
             "/tmp".to_string(),
-            Ok(vec![SftpEntry {
+            Ok(vec![RemoteEntry {
                 name: "novo.txt".to_string(),
                 path: "/tmp/novo.txt".to_string(),
-                kind: EntryKind::File,
+                kind: RemoteKind::File,
                 size: 4,
                 modified: None,
                 mode: Some(0o644),
@@ -5480,7 +5578,7 @@ mod tests {
         assert!(tab.remote.anchor.is_none());
     }
 
-    fn test_job(tab: &mut SftpTab, retry: RetrySpec) -> u64 {
+    fn test_job(tab: &mut FilesTab, retry: RetrySpec) -> u64 {
         let id = tab.alloc_id();
         tab.jobs.push(JobView {
             id,
@@ -5530,7 +5628,7 @@ mod tests {
 
     #[test]
     fn ids_stay_monotonic_across_reconnect() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         let first = tab.alloc_id();
         tab.on_connected();
         assert_eq!(tab.alloc_id(), first + 1);
@@ -5553,7 +5651,7 @@ mod tests {
     #[test]
     fn sftp_view_renders_queue_and_conflict_modal() {
         let ctx = egui::Context::default();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         let id = test_job(
             &mut tab,
             RetrySpec::Download {
@@ -5561,12 +5659,12 @@ mod tests {
                 dest: std::env::temp_dir(),
             },
         );
-        tab.handle_event(SftpEvent::JobStarted {
+        tab.handle_event(RemoteEvent::JobStarted {
             id,
             items_total: 2,
             bytes_total: None,
         });
-        tab.handle_event(SftpEvent::Conflict {
+        tab.handle_event(RemoteEvent::Conflict {
             id,
             direction: Direction::Download,
             source: "/r/a".to_string(),
@@ -5584,9 +5682,9 @@ mod tests {
         };
         let _ = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let _ = sftp_view(ui, &mut tab, &test_session(), false);
+                let _ = files_view(ui, &mut tab, &test_session(), false);
             });
-            let _ = sftp_modals(ui.ctx(), &mut tab);
+            let _ = files_modals(ui.ctx(), &mut tab);
         });
         assert_eq!(tab.jobs.len(), 1);
         assert_eq!(tab.jobs[0].state, JobState::Running);
@@ -5597,7 +5695,7 @@ mod tests {
 
     #[test]
     fn stale_listed_is_ignored() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.remote.cwd = "/atual".to_string();
         tab.remote.listing = Listing::Loading;
         tab.list_id = Some(2);
@@ -5609,7 +5707,7 @@ mod tests {
 
     #[test]
     fn job_events_update_progress_and_done() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         let id = test_job(
             &mut tab,
             RetrySpec::Download {
@@ -5617,7 +5715,7 @@ mod tests {
                 dest: std::env::temp_dir(),
             },
         );
-        tab.handle_event(SftpEvent::JobStarted {
+        tab.handle_event(RemoteEvent::JobStarted {
             id,
             items_total: 2,
             bytes_total: Some(10),
@@ -5625,7 +5723,7 @@ mod tests {
         assert_eq!(tab.jobs[0].state, JobState::Running);
         assert_eq!(tab.jobs[0].items_total, 2);
         assert_eq!(tab.jobs[0].label, "job (2 arquivos)");
-        tab.handle_event(SftpEvent::JobProgress {
+        tab.handle_event(RemoteEvent::JobProgress {
             id,
             items_done: 1,
             bytes_done: 4,
@@ -5634,7 +5732,7 @@ mod tests {
         });
         assert_eq!(tab.jobs[0].items_done, 1);
         assert_eq!(tab.jobs[0].bytes_done, 4);
-        tab.handle_event(SftpEvent::JobDone {
+        tab.handle_event(RemoteEvent::JobDone {
             id,
             outcome: JobOutcome::Completed { ignored_links: 3 },
         });
@@ -5644,7 +5742,7 @@ mod tests {
 
     #[test]
     fn closed_interrupts_active_jobs_and_ignores_late_failure() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         let id = test_job(
             &mut tab,
             RetrySpec::Upload {
@@ -5652,17 +5750,17 @@ mod tests {
                 dest: "/r".to_string(),
             },
         );
-        tab.handle_event(SftpEvent::JobStarted {
+        tab.handle_event(RemoteEvent::JobStarted {
             id,
             items_total: 1,
             bytes_total: None,
         });
-        assert!(tab.handle_event(SftpEvent::Closed {
+        assert!(tab.handle_event(RemoteEvent::Closed {
             reason: "caiu".to_string(),
         }));
         assert_eq!(tab.jobs[0].state, JobState::Interrupted);
         assert!(tab.conn.is_none());
-        tab.handle_event(SftpEvent::JobDone {
+        tab.handle_event(RemoteEvent::JobDone {
             id,
             outcome: JobOutcome::Failed("tarde".to_string()),
         });
@@ -5692,8 +5790,8 @@ mod tests {
 
     #[test]
     fn repeated_conflict_for_the_same_job_is_not_queued_twice() {
-        let mut tab = SftpTab::connecting(None);
-        tab.handle_event(SftpEvent::Conflict {
+        let mut tab = FilesTab::connecting(None);
+        tab.handle_event(RemoteEvent::Conflict {
             id: 9,
             direction: Direction::Download,
             source: "/r/a".to_string(),
@@ -5701,7 +5799,7 @@ mod tests {
             source_size: 1,
             dest_size: 1,
         });
-        tab.handle_event(SftpEvent::Conflict {
+        tab.handle_event(RemoteEvent::Conflict {
             id: 9,
             direction: Direction::Download,
             source: "/r/a".to_string(),
@@ -5714,7 +5812,7 @@ mod tests {
 
     #[test]
     fn close_confirmation_only_when_a_job_is_active() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         assert!(!tab.request_close(7));
         let id = test_job(
             &mut tab,
@@ -5725,7 +5823,7 @@ mod tests {
         );
         assert!(tab.request_close(7));
         assert_eq!(tab.confirm, Some(Confirm::CloseTab { id: 7 }));
-        tab.handle_event(SftpEvent::JobDone {
+        tab.handle_event(RemoteEvent::JobDone {
             id,
             outcome: JobOutcome::Cancelled,
         });
@@ -5738,7 +5836,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("a.txt");
         std::fs::write(&local, b"a").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(edited_file("/r/a.txt", local));
 
         // Cópia limpa não bloqueia o fechamento.
@@ -5756,7 +5854,7 @@ mod tests {
 
     #[test]
     fn clear_finished_keeps_queued_and_running() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         let queued = test_job(
             &mut tab,
             RetrySpec::Download {
@@ -5778,12 +5876,12 @@ mod tests {
                 dest: "/r".to_string(),
             },
         );
-        tab.handle_event(SftpEvent::JobStarted {
+        tab.handle_event(RemoteEvent::JobStarted {
             id: running,
             items_total: 1,
             bytes_total: Some(1),
         });
-        tab.handle_event(SftpEvent::JobDone {
+        tab.handle_event(RemoteEvent::JobDone {
             id: done,
             outcome: JobOutcome::Completed { ignored_links: 0 },
         });
@@ -5796,7 +5894,7 @@ mod tests {
 
     #[test]
     fn paste_on_the_same_side_is_a_no_op_with_status() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.clip = Some(Clip {
             side: Side::Local,
             paths: ClipPaths::Local(vec![PathBuf::from("/l/a")]),
@@ -5812,7 +5910,7 @@ mod tests {
 
     #[test]
     fn enqueue_without_connection_reports_status() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         assert_eq!(
             tab.enqueue_upload(vec![PathBuf::from("/l/a")], "/r".to_string()),
             None
@@ -5927,11 +6025,11 @@ mod tests {
 
     #[test]
     fn delete_request_uses_selected_paths() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.remote.cwd = "/".to_string();
         tab.remote.listing = Listing::Ready(vec![
-            entry("a.txt", EntryKind::File),
-            entry("dir", EntryKind::Dir),
+            entry("a.txt", RemoteKind::File),
+            entry("dir", RemoteKind::Dir),
         ]);
         tab.remote.selected.insert("a.txt".to_string());
         tab.remote.selected.insert("dir".to_string());
@@ -5947,7 +6045,7 @@ mod tests {
 
     #[test]
     fn delete_refuses_root_and_empty_selection() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.request_delete(false, vec!["/".to_string()]);
         assert!(tab.confirm.is_none());
         assert!(tab.status.as_deref().unwrap_or_default().contains("raiz"));
@@ -5969,7 +6067,7 @@ mod tests {
         let tree = dir.path().join("pasta");
         std::fs::create_dir(&tree).unwrap();
         std::fs::write(tree.join("b.txt"), b"y").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.navigate_local(dir.path().to_path_buf());
         tab.delete_paths(
             false,
@@ -5983,7 +6081,7 @@ mod tests {
     #[test]
     fn local_folder_and_rename_are_applied() {
         let dir = tempfile::tempdir().unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.navigate_local(dir.path().to_path_buf());
         tab.create_folder(false, "nova pasta");
         assert!(dir.path().join("nova pasta").is_dir());
@@ -6000,12 +6098,12 @@ mod tests {
 
     #[test]
     fn op_done_success_and_error_land_in_status() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.pending_ops.push(PendingOp {
             id: 4,
             success: "pasta criada".to_string(),
         });
-        tab.handle_event(SftpEvent::OpDone {
+        tab.handle_event(RemoteEvent::OpDone {
             id: 4,
             result: Ok(()),
         });
@@ -6015,7 +6113,7 @@ mod tests {
             id: 5,
             success: "renomeado".to_string(),
         });
-        tab.handle_event(SftpEvent::OpDone {
+        tab.handle_event(RemoteEvent::OpDone {
             id: 5,
             result: Err("sem permissão".to_string()),
         });
@@ -6025,9 +6123,9 @@ mod tests {
 
     #[test]
     fn unknown_op_done_is_ignored() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.status = Some("antes".to_string());
-        tab.handle_event(SftpEvent::OpDone {
+        tab.handle_event(RemoteEvent::OpDone {
             id: 99,
             result: Err("tarde".to_string()),
         });
@@ -6036,10 +6134,10 @@ mod tests {
 
     #[test]
     fn permissions_dialog_uses_single_mode_or_mixed_dash() {
-        let mut tab = SftpTab::connecting(None);
-        let mut a = entry("a", EntryKind::File);
+        let mut tab = FilesTab::connecting(None);
+        let mut a = entry("a", RemoteKind::File);
         a.mode = Some(0o644);
-        let mut b = entry("b", EntryKind::File);
+        let mut b = entry("b", RemoteKind::File);
         b.mode = Some(0o600);
         tab.remote.listing = Listing::Ready(vec![a, b]);
         tab.remote.selected.insert("a".into());
@@ -6053,7 +6151,7 @@ mod tests {
         assert_eq!(permission_preview(dialog), "—");
 
         tab.file_dialog = None;
-        let mut dir = entry("d", EntryKind::Dir);
+        let mut dir = entry("d", RemoteKind::Dir);
         dir.mode = Some(0o755);
         tab.remote.listing = Listing::Ready(vec![dir]);
         tab.remote.selected.clear();
@@ -6067,7 +6165,7 @@ mod tests {
         assert_eq!(permission_preview(dialog), "drwxr-xr-x");
 
         tab.file_dialog = None;
-        let mut setuid = entry("s", EntryKind::File);
+        let mut setuid = entry("s", RemoteKind::File);
         setuid.mode = Some(0o4755);
         tab.remote.listing = Listing::Ready(vec![setuid]);
         tab.remote.selected.clear();
@@ -6084,10 +6182,10 @@ mod tests {
 
     #[test]
     fn permissions_group_mixed_special_bits() {
-        let mut tab = SftpTab::connecting(None);
-        let mut sticky = entry("sticky", EntryKind::Dir);
+        let mut tab = FilesTab::connecting(None);
+        let mut sticky = entry("sticky", RemoteKind::Dir);
         sticky.mode = Some(0o1777);
-        let mut normal = entry("normal", EntryKind::File);
+        let mut normal = entry("normal", RemoteKind::File);
         normal.mode = Some(0o644);
         tab.remote.listing = Listing::Ready(vec![sticky, normal]);
         tab.remote.selected.insert("sticky".into());
@@ -6115,7 +6213,7 @@ mod tests {
 
     #[test]
     fn new_folder_name_validation_rejects_existing_and_slash() {
-        let listing = Listing::Ready(vec![entry("a.txt", EntryKind::File)]);
+        let listing = Listing::Ready(vec![entry("a.txt", RemoteKind::File)]);
         assert!(validate_new_folder_name(&listing, "", false).is_some());
         assert!(validate_new_folder_name(&listing, "a/b", false).is_some());
         assert!(validate_new_folder_name(&listing, "a.txt", false).is_some());
@@ -6145,8 +6243,8 @@ mod tests {
     #[test]
     fn rename_problem_rejects_empty_slash_and_existing() {
         let entries = vec![
-            entry("a.txt", EntryKind::File),
-            entry("b.txt", EntryKind::File),
+            entry("a.txt", RemoteKind::File),
+            entry("b.txt", RemoteKind::File),
         ];
         assert!(rename_problem(&entries, "a.txt", "", false).is_some());
         assert!(rename_problem(&entries, "a.txt", "a/b", false).is_some());
@@ -6162,7 +6260,7 @@ mod tests {
     #[test]
     fn pane_menu_renders_without_triggering_actions() {
         let ctx = egui::Context::default();
-        let entries = vec![entry("a.txt", EntryKind::File)];
+        let entries = vec![entry("a.txt", RemoteKind::File)];
         let selected = BTreeSet::from(["a.txt".to_string()]);
         let input = || egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -6173,12 +6271,12 @@ mod tests {
         };
         let _ = ctx.run_ui(input(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                assert_eq!(pane_menu(ui, Side::Remote, &selected, &entries), None);
+                assert_eq!(pane_menu(ui, Side::Remote, &selected, &entries, true), None);
             });
         });
         let _ = ctx.run_ui(input(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                assert_eq!(pane_menu(ui, Side::Local, &selected, &entries), None);
+                assert_eq!(pane_menu(ui, Side::Local, &selected, &entries, false), None);
             });
         });
     }
@@ -6217,7 +6315,7 @@ mod tests {
 
     #[test]
     fn delete_paths_refuses_root_for_the_remote() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.delete_paths(true, &["/".to_string()]);
         assert!(tab.status.as_deref().unwrap_or_default().contains("raiz"));
         assert!(tab.pending_ops.is_empty());
@@ -6228,7 +6326,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, b"x").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.navigate_local(dir.path().to_path_buf());
         tab.local.selected.insert("a.txt".to_string());
         tab.focus = Side::Local;
@@ -6249,7 +6347,7 @@ mod tests {
         };
         let _ = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let _ = sftp_view(ui, &mut tab, &test_session(), false);
+                let _ = files_view(ui, &mut tab, &test_session(), false);
             });
         });
         assert_eq!(
@@ -6266,7 +6364,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, b"x").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.navigate_local(dir.path().to_path_buf());
         tab.local.selected.insert("a.txt".to_string());
         tab.focus = Side::Local;
@@ -6294,7 +6392,7 @@ mod tests {
         };
         let _ = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let _ = sftp_view(ui, &mut tab, &test_session(), false);
+                let _ = files_view(ui, &mut tab, &test_session(), false);
             });
         });
         assert_eq!(
@@ -6310,7 +6408,7 @@ mod tests {
     fn modal_open_blocks_delete_shortcut() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.navigate_local(dir.path().to_path_buf());
         tab.local.selected.insert("a.txt".to_string());
         tab.focus = Side::Local;
@@ -6338,7 +6436,7 @@ mod tests {
         };
         let _ = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let _ = sftp_view(ui, &mut tab, &test_session(), false);
+                let _ = files_view(ui, &mut tab, &test_session(), false);
             });
         });
         assert!(tab.confirm.is_none());
@@ -6349,14 +6447,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
         std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.navigate_local(dir.path().to_path_buf());
         tab.local.selected.insert("a.txt".to_string());
         tab.focus = Side::Local;
         begin_rename(&mut tab.local, "a.txt".to_string());
 
         let ctx = egui::Context::default();
-        let run = |tab: &mut SftpTab, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+        let run = |tab: &mut FilesTab, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -6368,7 +6466,7 @@ mod tests {
             };
             let _ = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    let _ = sftp_view(ui, tab, &test_session(), false);
+                    let _ = files_view(ui, tab, &test_session(), false);
                 });
             });
         };
@@ -6444,7 +6542,7 @@ mod tests {
     #[test]
     fn sftp_modals_render_delete_and_new_folder_dialogs() {
         let ctx = egui::Context::default();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.confirm = Some(Confirm::Delete {
             remote: true,
             paths: vec!["/a".into(), "/b".into()],
@@ -6457,7 +6555,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(input, |ui| {
-            let _ = sftp_modals(ui.ctx(), &mut tab);
+            let _ = files_modals(ui.ctx(), &mut tab);
         });
         assert!(matches!(tab.confirm, Some(Confirm::Delete { .. })));
         tab.confirm = None;
@@ -6475,7 +6573,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(input, |ui| {
-            let _ = sftp_modals(ui.ctx(), &mut tab);
+            let _ = files_modals(ui.ctx(), &mut tab);
         });
         assert!(tab.file_dialog.is_some());
 
@@ -6496,14 +6594,14 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(input, |ui| {
-            let _ = sftp_modals(ui.ctx(), &mut tab);
+            let _ = files_modals(ui.ctx(), &mut tab);
         });
         assert!(matches!(tab.file_dialog, Some(FileDialog::Permissions(_))));
     }
 
     #[test]
     fn closing_clears_remote_ops_and_dialogs() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.pending_ops.push(PendingOp {
             id: 1,
             success: "x".to_string(),
@@ -6521,7 +6619,7 @@ mod tests {
 
     #[test]
     fn has_modal_covers_dialogs_and_conflicts() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         assert!(!tab.has_modal());
         tab.file_dialog = Some(FileDialog::Permissions(PermissionsDialog {
             groups: vec![PermissionGroup {
@@ -6552,11 +6650,11 @@ mod tests {
         }
     }
 
-    fn sftp_entry(path: &str, size: u64, modified: Option<u32>) -> SftpEntry {
-        SftpEntry {
+    fn sftp_entry(path: &str, size: u64, modified: Option<u32>) -> RemoteEntry {
+        RemoteEntry {
             name: remote_base_name(path),
             path: path.to_string(),
-            kind: EntryKind::File,
+            kind: RemoteKind::File,
             size,
             modified,
             mode: Some(0o644),
@@ -6674,7 +6772,7 @@ mod tests {
         let local = dir.path().join("a.txt");
         std::fs::write(&local, b"one").unwrap();
         let metadata = std::fs::metadata(&local).unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(EditedFile {
             remote: "/r/a.txt".to_string(),
             local: local.clone(),
@@ -6710,7 +6808,7 @@ mod tests {
         let second = dir.path().join("b.txt");
         std::fs::write(&first, b"a").unwrap();
         std::fs::write(&second, b"b").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(edited_file("/r/a.txt", first.clone()));
         tab.edits.push(edited_file("/r/b.txt", second.clone()));
         tab.pending_edit_uploads.push(PendingEditUpload {
@@ -6732,7 +6830,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("a.txt");
         std::fs::write(&local, b"a").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(edited_file("/r/a.txt", local.clone()));
         assert!(!tab.edits[0].dirty);
         tab.discard_edit(0);
@@ -6747,7 +6845,7 @@ mod tests {
 
     #[test]
     fn reopen_missing_copy_reports_status_without_opening() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(EditedFile {
             remote: "/r/a.txt".to_string(),
             local: PathBuf::from("/nao/existe/a.txt"),
@@ -6773,7 +6871,7 @@ mod tests {
         let local = dir.path().join("a.txt");
         std::fs::write(&local, b"novo").unwrap();
         let metadata = std::fs::metadata(&local).unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(EditedFile {
             remote: "/r/a.txt".to_string(),
             local: local.clone(),
@@ -6825,11 +6923,11 @@ mod tests {
 
         // Um JobDone/Listed atrasado não pode ressuscitar a edição nem
         // disparar o upload descartado.
-        tab.handle_event(SftpEvent::JobDone {
+        tab.handle_event(RemoteEvent::JobDone {
             id,
             outcome: JobOutcome::Completed { ignored_links: 0 },
         });
-        tab.handle_event(SftpEvent::Listed {
+        tab.handle_event(RemoteEvent::Listed {
             id: 77,
             path: "/r".to_string(),
             result: Ok(vec![sftp_entry("/r/a.txt", 4, Some(9))]),
@@ -6864,7 +6962,7 @@ mod tests {
 
     #[test]
     fn changed_remote_asks_for_overwrite_confirmation() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(EditedFile {
             remote: "/r/a.txt".to_string(),
             local: PathBuf::from("/nao/existe"),
@@ -6893,7 +6991,7 @@ mod tests {
         let local = dir.path().join("a.txt");
         std::fs::write(&local, b"novo").unwrap();
         let metadata = std::fs::metadata(&local).unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(EditedFile {
             remote: "/r/a.txt".to_string(),
             local: local.clone(),
@@ -6925,7 +7023,7 @@ mod tests {
         let local = dir.path().join("a.txt");
         std::fs::write(&local, b"antigo").unwrap();
         let metadata = std::fs::metadata(&local).unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(EditedFile {
             remote: "/r/a.txt".to_string(),
             local: local.clone(),
@@ -6961,7 +7059,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("a.txt");
         std::fs::write(&local, b"a").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(edited_file("/r/a.txt", local.clone()));
         let retry = RetrySpec::Upload {
             sources: vec![local],
@@ -6987,7 +7085,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("a.txt");
         std::fs::write(&local, b"abc").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         let index = tab
             .record_edit(PendingEditDownload {
                 job_id: 1,
@@ -7007,7 +7105,7 @@ mod tests {
 
     #[test]
     fn failed_download_is_not_recorded_as_an_edit() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         assert!(tab
             .record_edit(PendingEditDownload {
                 job_id: 2,
@@ -7029,7 +7127,7 @@ mod tests {
     fn failed_edit_download_job_is_not_recorded() {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("a.txt");
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         let id = tab.alloc_id();
         tab.jobs.push(JobView {
             id,
@@ -7054,7 +7152,7 @@ mod tests {
             remote_size: 1,
             remote_mtime: None,
         });
-        tab.handle_event(SftpEvent::JobDone {
+        tab.handle_event(RemoteEvent::JobDone {
             id,
             outcome: JobOutcome::Failed("caiu".to_string()),
         });
@@ -7069,7 +7167,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("a.txt");
         std::fs::write(&local, b"a").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(edited_file("/r/a.txt", local));
         tab.edits[0].dirty = true;
         tab.request_send_back(0);
@@ -7083,9 +7181,9 @@ mod tests {
 
     #[test]
     fn edit_stat_listed_does_not_touch_the_remote_pane() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.remote.cwd = "/atual".to_string();
-        tab.remote.listing = Listing::Ready(vec![entry("a.txt", EntryKind::File)]);
+        tab.remote.listing = Listing::Ready(vec![entry("a.txt", RemoteKind::File)]);
         tab.edits.push(EditedFile {
             remote: "/r/a.txt".to_string(),
             local: PathBuf::from("/nao/existe"),
@@ -7102,7 +7200,7 @@ mod tests {
             remote: "/r/a.txt".to_string(),
             purpose: EditStatPurpose::BeforeUpload,
         });
-        let event = SftpEvent::Listed {
+        let event = RemoteEvent::Listed {
             id: 42,
             path: "/r".to_string(),
             result: Ok(vec![sftp_entry("/r/a.txt", 99, Some(7))]),
@@ -7116,7 +7214,7 @@ mod tests {
     #[test]
     fn overwrite_remote_modal_renders_without_confirming() {
         let ctx = egui::Context::default();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(EditedFile {
             remote: "/r/a.txt".to_string(),
             local: PathBuf::from("/nao/existe"),
@@ -7136,7 +7234,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(input, |ui| {
-            let _ = sftp_modals(ui.ctx(), &mut tab);
+            let _ = files_modals(ui.ctx(), &mut tab);
         });
         assert_eq!(tab.confirm, Some(Confirm::OverwriteRemote { edit: 0 }));
         assert!(tab.jobs.is_empty());
@@ -7149,7 +7247,7 @@ mod tests {
         let clean = dir.path().join("b.txt");
         std::fs::write(&local, b"x").unwrap();
         std::fs::write(&clean, b"y").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         let mut edit = edited_file("/r/a.txt", local);
         edit.dirty = true;
         tab.edits.push(edit);
@@ -7164,7 +7262,7 @@ mod tests {
         };
         let _ = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let _ = sftp_view(ui, &mut tab, &test_session(), false);
+                let _ = files_view(ui, &mut tab, &test_session(), false);
             });
         });
         // A lista mostra também a cópia limpa, que continua descartável.
@@ -7178,7 +7276,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("a.txt");
         std::fs::write(&local, b"a").unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(edited_file("/r/a.txt", local));
         tab.edits[0].dirty = true;
         tab.pending_edit_uploads.push(PendingEditUpload {
@@ -7200,7 +7298,7 @@ mod tests {
 
     #[test]
     fn begin_edit_on_a_clean_entry_reopens_without_downloading() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.edits.push(EditedFile {
             remote: "/r/a.txt".to_string(),
             local: PathBuf::from("/nao/existe/a.txt"),
@@ -7238,7 +7336,7 @@ mod tests {
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
         std::fs::write(&local, b"nao enviado").unwrap();
 
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         // open_existing=false: o teste não pode abrir um editor real.
         assert!(tab
             .begin_edit_impl(&session, "/r/a.txt".to_string(), (10, Some(3)), false)
@@ -7260,7 +7358,7 @@ mod tests {
 
     #[test]
     fn begin_edit_refuses_duplicate_and_the_twenty_first() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         let session = test_session();
         for index in 0..EDIT_LIMIT {
             tab.edits.push(EditedFile {
@@ -7294,7 +7392,7 @@ mod tests {
     fn sftp_state_roundtrips() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sftp.json");
-        let mut state = SftpState::default();
+        let mut state = FilesState::default();
         state.paths.insert(
             "h:22:u".into(),
             SavedPath {
@@ -7302,8 +7400,8 @@ mod tests {
                 local: "/tmp".into(),
             },
         );
-        save_sftp_state(&path, &state).unwrap();
-        let back = load_sftp_state(&path);
+        save_files_state(&path, &state).unwrap();
+        let back = load_files_state(&path);
         assert_eq!(back.paths["h:22:u"].remote, "/var");
         assert_eq!(back.split, 0.5);
         assert!(back.hidden);
@@ -7314,7 +7412,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sftp.json");
         std::fs::write(&path, "{").unwrap();
-        let state = load_sftp_state(&path);
+        let state = load_files_state(&path);
         assert_eq!(state.split, 0.5);
         assert!(state.hidden);
     }
@@ -7323,7 +7421,25 @@ mod tests {
     fn session_path_key_matches_keychain_format() {
         let mut session = test_session();
         session.user = Some("root".to_string());
-        assert_eq!(session_path_key(&session), "127.0.0.1:22:root");
+        assert_eq!(files_path_key(&session), "127.0.0.1:22:root");
+    }
+
+    #[test]
+    fn ftp_path_key_has_protocol_prefix() {
+        let mut session = test_session();
+        session.protocol = Protocol::Ftp;
+        session.port = 21;
+        session.user = Some("admin".to_string());
+        assert_eq!(files_path_key(&session), "ftp:127.0.0.1:21:admin");
+    }
+
+    #[test]
+    fn ftp_tab_has_ftp_caps() {
+        let tab = FilesTab::connecting_ftp(None);
+        assert_eq!(tab.kind, FilesKind::Ftp);
+        assert!(!tab.caps.chmod);
+        assert_eq!(tab.caps.max_active_jobs, 1);
+        assert!(!tab.caps.home_tilde);
     }
 
     #[test]
@@ -7331,10 +7447,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("proj");
         std::fs::create_dir(&sub).unwrap();
-        let mut state = SftpState {
+        let mut state = FilesState {
             hidden: false,
             split: 0.9,
-            ..SftpState::default()
+            ..FilesState::default()
         };
         state.paths.insert(
             "127.0.0.1:22:".to_string(),
@@ -7343,7 +7459,7 @@ mod tests {
                 local: sub.display().to_string(),
             },
         );
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         apply_saved_paths(&mut tab, &state, &test_session());
         assert_eq!(tab.local.cwd, sub);
         assert!(!tab.hidden);
@@ -7354,7 +7470,7 @@ mod tests {
     #[test]
     fn successful_navigation_is_marked_for_persistence() {
         let dir = tempfile::tempdir().unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.navigate_local(dir.path().to_path_buf());
         assert!(tab.take_state_changes().paths);
 
@@ -7369,7 +7485,7 @@ mod tests {
 
     #[test]
     fn apply_saved_paths_ignores_local_dir_that_does_not_exist() {
-        let mut state = SftpState::default();
+        let mut state = FilesState::default();
         state.paths.insert(
             "127.0.0.1:22:".to_string(),
             SavedPath {
@@ -7377,7 +7493,7 @@ mod tests {
                 local: "/nao/existe/sshc-local".to_string(),
             },
         );
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         apply_saved_paths(&mut tab, &state, &test_session());
         assert_eq!(tab.local.cwd, home_dir());
     }
@@ -7385,7 +7501,7 @@ mod tests {
     #[test]
     fn local_navigation_before_remote_listing_does_not_save_slash() {
         let dir = tempfile::tempdir().unwrap();
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.navigate_local(dir.path().to_path_buf());
         assert!(tab.take_state_changes().paths);
         let saved = tab.saved_path();
@@ -7394,16 +7510,16 @@ mod tests {
         assert!(saved.remote.is_empty());
 
         let path = dir.path().join("sftp.json");
-        let mut state = SftpState::default();
+        let mut state = FilesState::default();
         state.paths.insert("127.0.0.1:22:".to_string(), saved);
-        save_sftp_state(&path, &state).unwrap();
-        let back = load_sftp_state(&path);
+        save_files_state(&path, &state).unwrap();
+        let back = load_files_state(&path);
         assert!(back.paths["127.0.0.1:22:"].remote.is_empty());
     }
 
     #[test]
     fn failed_list_keeps_last_confirmed_remote() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.list_id = Some(1);
         tab.apply_listed(1, "/srv".to_string(), Ok(Vec::new()));
         assert_eq!(tab.saved_path().remote, "/srv");
@@ -7418,7 +7534,7 @@ mod tests {
 
     #[test]
     fn successful_listed_updates_saved_remote() {
-        let mut tab = SftpTab::connecting(None);
+        let mut tab = FilesTab::connecting(None);
         tab.list_id = Some(1);
         tab.apply_listed(1, "/srv".to_string(), Ok(Vec::new()));
         assert_eq!(tab.saved_path().remote, "/srv");

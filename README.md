@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/diorgesl/sshc/actions/workflows/ci.yml/badge.svg)](https://github.com/diorgesl/sshc/actions/workflows/ci.yml)
 
-Cliente SSH multi-sessão em Rust (protótipo). Marca provisória: `sshc`.
+Cliente SSH/FTP multi-sessão em Rust (protótipo). Marca provisória: `sshc`.
 
 **Download:** [releases](https://github.com/diorgesl/sshc/releases) — instaladores
 (`.dmg`, `setup.exe`, `.deb`) e binários (`.zip`/`.tar.gz`) gerados pelo GitHub Actions.
@@ -97,8 +97,9 @@ O app lembra **quais grupos ficaram abertos/fechados** (`…/sshc/groups`) e o
 janela só, o tamanho salvo é o da janela — não um por sessão.
 
 **Conecta de verdade:** SSH (chave ou senha, PTY e resize), Telnet (filtro IAC
-recusando opções) e Serial (porta + baud). A conexão abre numa thread — a janela
-continua respondendo, mostra "conectando em …" e o TCP tem timeout de 10s.
+recusando opções), Serial (porta + baud) e FTP (explorer de arquivos, sem
+terminal). A conexão abre numa thread — a janela continua respondendo, mostra
+"conectando em …" e o TCP tem timeout de 10s.
 
 Servidores antigos: se não houver **nenhum** algoritmo moderno em comum (OLTs
 que só oferecem SHA-1), o cliente tenta de novo uma vez com KEX SHA-1,
@@ -285,6 +286,35 @@ favoritos, busca remota ou comparação de pastas. O SFTP exige uma aba SSH (sem
 Telnet/Serial) e a listagem local é síncrona — um mount de rede pode segurar a
 janela enquanto lista.
 
+## FTP
+
+Sessões **FTP puro** (porta 21, sem TLS) abrem direto o explorer de arquivos —
+não existe terminal FTP. Cadastre a sessão com protocolo **FTP** (ou use o Quick
+connect) e dê duplo clique/ENTER: a aba `FTP · <sessão>` tem as mesmas duas
+panes, filtros, fila, conflitos, drag & drop e edição remota do SFTP.
+
+- **Anônimo:** deixe o usuário vazio; o diálogo FTP também tem "Acesso anônimo".
+- **Senha:** no diálogo FTP, "Salvar no Keychain" usa o Keychain do macOS. No
+  Windows/Linux a senha é pedida a cada conexão. Nada vai para o TOML/sync.
+- **Sem criptografia:** FTP puro manda a senha em claro. O aviso aparece no
+  formulário e na aba; não há FTPS/TLS na v1.
+- **Conexão:** modo passivo, uma transferência por vez (a conexão de controle é
+  única). A listagem prefere `MLSD` e cai para `LIST`; nomes em UTF-8.
+- **Operações:** navegar, criar pasta, renomear, excluir (recursivo), subir,
+  baixar, cancelar e resolver conflitos. `chmod` e criação de links não existem
+  no FTP; a UI esconde essas ações.
+- **Caminho remoto:** POSIX absoluto; `~` não é expandido.
+- **Queda:** a aba mostra "conexão encerrada"; Reconectar usa as credenciais da
+  memória. A fila não é retomada.
+- **Persistência:** os caminhos ficam no mesmo `sftp.json`, com chave
+  `ftp:host:porta:usuário`; SFTP e FTP não se misturam.
+
+Sessões FTP importadas do SecureCRT (`Protocol Name=FTP`) passam a ser
+reconhecidas. O TOML usa `protocol = "ftp"`; versões antigas (0.4.0) não sabem
+ler esse valor e mostram a store vazia até atualizar — o `sync` continua
+varrendo por caminho e não apaga nada. O FTP também não tem retomada, modo ativo,
+IPv6/EPSV dedicado nem codificação não-UTF8.
+
 ## Atualizações
 
 Na inicialização o app consulta `releases/latest` no GitHub. A versão atual
@@ -321,7 +351,7 @@ real). Nesse modo de teste a instalação fica desabilitada — sem ele, o
   theme                     # system, light ou dark (seletor da barra)
   groups                    # grupos recolhidos (um por linha)
   window                    # largura x altura da janela
-  sftp.json                 # SFTP: ocultos, divisória e caminhos por sessão
+  sftp.json                 # explorer (SFTP/FTP): ocultos, divisória e caminhos
 ```
 
 O manifesto e os conflitos ficam **fora** da store de propósito: se ficassem
