@@ -92,6 +92,7 @@ fn session_from_text(text: &str, path: &Path) -> Option<Session> {
         "Telnet" => Protocol::Telnet,
         "Serial" => Protocol::Serial,
         "Local Shell" => Protocol::LocalShell,
+        "FTP" => Protocol::Ftp,
         other => Protocol::Other(other.to_string()),
     };
     let port = ini
@@ -171,6 +172,15 @@ D:\"Some Boolean\"=1\r\n";
         let s = session_from_text(text, Path::new("/tmp/telnet.ini")).unwrap();
         assert_eq!(s.protocol, Protocol::Telnet);
         assert_eq!(s.port, 23);
+    }
+
+    #[test]
+    fn ftp_falls_back_to_port_21() {
+        let text = "S:\"Hostname\"=10.0.0.10\nS:\"Protocol Name\"=FTP\nS:\"Username\"=admin\n";
+        let s = session_from_text(text, Path::new("/tmp/ftp.ini")).unwrap();
+        assert_eq!(s.protocol, Protocol::Ftp);
+        assert_eq!(s.port, 21);
+        assert_eq!(s.user.as_deref(), Some("admin"));
     }
 
     #[test]

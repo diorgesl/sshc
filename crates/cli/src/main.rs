@@ -78,7 +78,15 @@ fn main() -> Result<()> {
         }
         Cmd::List => {
             let store = Store::open(cloud::store_root())?;
-            for entry in store.load_all()? {
+            let report = store.load_all_report()?;
+            for error in &report.errors {
+                eprintln!(
+                    "aviso: {} ignorado: {}",
+                    error.path.display(),
+                    error.message
+                );
+            }
+            for entry in report.entries {
                 let group = if entry.group.is_empty() {
                     "-".to_string()
                 } else {
@@ -276,6 +284,7 @@ fn protocol_label(p: &sshc_core::Protocol) -> String {
         sshc_core::Protocol::Telnet => "telnet".into(),
         sshc_core::Protocol::Serial => "serial".into(),
         sshc_core::Protocol::LocalShell => "local".into(),
+        sshc_core::Protocol::Ftp => "ftp".into(),
         sshc_core::Protocol::Other(o) => o.to_lowercase(),
     }
 }

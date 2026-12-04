@@ -12,6 +12,20 @@ pub struct SessionEntry {
     pub path: PathBuf,
 }
 
+/// Arquivo que não pôde ser lido/parseado na varredura tolerante.
+#[derive(Debug, Clone)]
+pub struct LoadError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+/// Resultado de uma varredura que não aborta no primeiro arquivo inválido.
+#[derive(Debug, Default)]
+pub struct LoadReport {
+    pub entries: Vec<SessionEntry>,
+    pub errors: Vec<LoadError>,
+}
+
 /// Diretório de sessões: `<root>/<grupo>/<nome>.toml`.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -30,7 +44,18 @@ impl Store {
     }
 
     pub fn load_all(&self) -> Result<Vec<SessionEntry>> {
-        let mut out = Vec::new();
+        let report = self.load_all_report()?;
+        if let Some(error) = report.errors.first() {
+            anyhow::bail!("lendo {}: {}", error.path.display(), error.message);
+        }
+        Ok(report.entries)
+    }
+
+    /// Varre a store e devolve as sessões válidas junto com os arquivos que
+    /// falharam. Um arquivo .toml de versão futura (ou corrompido) não derruba
+    /// a lista inteira.
+    pub fn load_all_report(&self) -> Result<LoadReport> {
+        let mut report = LoadReport::default();
         for entry in WalkDir::new(&self.root)
             .into_iter()
             .filter_entry(|e| !is_hidden(e.path(), &self.root))
@@ -40,26 +65,42 @@ impl Store {
             if path.extension().and_then(|e| e.to_str()) != Some("toml") {
                 continue;
             }
-            let text =
-                fs::read_to_string(path).with_context(|| format!("lendo {}", path.display()))?;
-            let session: Session =
-                toml::from_str(&text).with_context(|| format!("parseando {}", path.display()))?;
+            let text = match fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(error) => {
+                    report.errors.push(LoadError {
+                        path: path.to_path_buf(),
+                        message: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let session: Session = match toml::from_str(&text) {
+                Ok(session) => session,
+                Err(error) => {
+                    report.errors.push(LoadError {
+                        path: path.to_path_buf(),
+                        message: error.to_string(),
+                    });
+                    continue;
+                }
+            };
             let group = path
                 .parent()
                 .and_then(|dir| dir.strip_prefix(&self.root).ok())
                 .map(|dir| dir.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            out.push(SessionEntry {
+            report.entries.push(SessionEntry {
                 group,
                 session,
                 path: path.to_path_buf(),
             });
         }
-        out.sort_by(|a, b| {
+        report.entries.sort_by(|a, b| {
             (a.group.as_str(), a.session.name.as_str())
                 .cmp(&(b.group.as_str(), b.session.name.as_str()))
         });
-        Ok(out)
+        Ok(report)
     }
 
     pub fn save(&self, group: &str, session: &Session) -> Result<PathBuf> {
@@ -189,5 +230,19 @@ mod tests {
         s.name = "a/b:c".into();
         let path = store.save("", &s).unwrap();
         assert_eq!(path.file_name().unwrap(), "a_b_c.toml");
+    }
+
+    #[test]
+    fn tolerant_load_reports_bad_file_and_keeps_good_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        store.save("A", &sample()).unwrap();
+        fs::write(tmp.path().join("broken.toml"), "protocol = ").unwrap();
+
+        let report = store.load_all_report().unwrap();
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].path.ends_with("broken.toml"));
+        assert!(store.load_all().is_err(), "a variante estrita deve falhar");
     }
 }

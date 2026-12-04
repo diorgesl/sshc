@@ -8,6 +8,7 @@ pub enum Protocol {
     Telnet,
     Serial,
     LocalShell,
+    Ftp,
     Other(String),
 }
 
@@ -16,6 +17,7 @@ impl Protocol {
         match self {
             Protocol::Ssh => Some(22),
             Protocol::Telnet => Some(23),
+            Protocol::Ftp => Some(21),
             _ => None,
         }
     }
@@ -91,6 +93,26 @@ mod tests {
             baud: None,
         };
         let text = toml::to_string_pretty(&s).unwrap();
+        let back: Session = toml::from_str(&text).unwrap();
+        assert_eq!(s, back);
+    }
+
+    #[test]
+    fn ftp_serializes_as_ftp_and_defaults_to_port_21() {
+        let s = Session {
+            name: "olt-01".into(),
+            protocol: Protocol::Ftp,
+            host: "10.0.0.10".into(),
+            port: 21,
+            user: Some("admin".into()),
+            emulation: default_emulation(),
+            auth: None,
+            description: None,
+            baud: None,
+        };
+        assert_eq!(Protocol::Ftp.default_port(), Some(21));
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert!(text.contains("protocol = \"ftp\""), "{text}");
         let back: Session = toml::from_str(&text).unwrap();
         assert_eq!(s, back);
     }

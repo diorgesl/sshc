@@ -12,7 +12,7 @@ use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
 use sshc_core::Session;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -39,166 +39,10 @@ const MAX_CONCURRENT_JOBS: usize = 3;
 /// Intervalo mínimo entre dois JobProgress do mesmo job.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Sentido de uma transferência.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-    Download,
-    Upload,
-}
-
-/// Política inicial de um job quando o destino já existe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConflictPolicy {
-    /// Pergunta ao usuário por arquivo, com um SftpEvent::Conflict por vez.
-    Ask,
-    /// Sobrescreve sem perguntar.
-    Overwrite,
-    /// Pula o arquivo conflitante sem perguntar, deixando o destino intacto.
-    Skip,
-}
-
-/// Resposta do usuário para um conflito de arquivo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConflictDecision {
-    /// Sobrescreve o destino com o conteúdo transferido.
-    Overwrite,
-    /// Grava ao lado do destino como "stem (n).ext".
-    Rename,
-    /// Mantém o destino e não transfere o arquivo.
-    Skip,
-}
-
-/// Desfecho de um job de transferência.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JobOutcome {
-    Completed { ignored_links: u64 },
-    Cancelled,
-    Failed(String),
-}
-
-/// Entrada de uma listagem remota.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SftpEntry {
-    pub name: String,
-    /// Caminho absoluto POSIX.
-    pub path: String,
-    pub kind: EntryKind,
-    pub size: u64,
-    /// Segundos desde a época Unix.
-    pub modified: Option<u32>,
-    /// Bits de permissão (sem o tipo do arquivo).
-    pub mode: Option<u32>,
-    pub link_target: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EntryKind {
-    File,
-    Dir,
-    Symlink,
-    Other,
-}
-
-#[derive(Debug)]
-pub enum SftpCmd {
-    List {
-        id: u64,
-        path: String,
-    },
-    Mkdir {
-        id: u64,
-        path: String,
-    },
-    Rename {
-        id: u64,
-        from: String,
-        to: String,
-    },
-    Delete {
-        id: u64,
-        paths: Vec<String>,
-        recursive: bool,
-    },
-    Chmod {
-        id: u64,
-        paths: Vec<String>,
-        mode: u32,
-    },
-    Download {
-        job_id: u64,
-        /// Caminhos remotos dos arquivos.
-        sources: Vec<String>,
-        /// Pasta local de destino.
-        dest: PathBuf,
-        policy: ConflictPolicy,
-    },
-    Upload {
-        job_id: u64,
-        /// Arquivos locais.
-        sources: Vec<PathBuf>,
-        /// Pasta remota de destino.
-        dest: String,
-        policy: ConflictPolicy,
-    },
-    /// Resposta a um SftpEvent::Conflict de um job em andamento.
-    ResolveConflict {
-        job_id: u64,
-        decision: ConflictDecision,
-        /// Fixa a decisão para os conflitos restantes do job.
-        apply_all: bool,
-    },
-    Cancel {
-        job_id: u64,
-    },
-    Disconnect,
-}
-
-#[derive(Debug)]
-pub enum SftpEvent {
-    Listed {
-        id: u64,
-        path: String,
-        result: std::result::Result<Vec<SftpEntry>, String>,
-    },
-    OpDone {
-        id: u64,
-        result: std::result::Result<(), String>,
-    },
-    /// Emitido antes do primeiro chunk, depois que o planejamento terminou.
-    JobStarted {
-        id: u64,
-        items_total: u64,
-        bytes_total: Option<u64>,
-    },
-    /// No máximo um a cada 100 ms por job, mais um progresso final com o
-    /// total completo antes de JobDone::Completed.
-    JobProgress {
-        id: u64,
-        items_done: u64,
-        bytes_done: u64,
-        bytes_total: Option<u64>,
-        current: String,
-    },
-    /// O destino de um arquivo já existe e a política do job pede decisão.
-    /// O job fica pausado até SftpCmd::ResolveConflict.
-    Conflict {
-        id: u64,
-        direction: Direction,
-        /// Origem: caminho remoto no download, local no upload.
-        source: String,
-        /// Destino: caminho local no download, remoto no upload.
-        dest: String,
-        source_size: u64,
-        dest_size: u64,
-    },
-    JobDone {
-        id: u64,
-        outcome: JobOutcome,
-    },
-    Closed {
-        reason: String,
-    },
-}
+pub use crate::remote::{
+    local_dest, ConflictDecision, ConflictPolicy, Direction, JobOutcome, RemoteCmd as SftpCmd,
+    RemoteEntry as SftpEntry, RemoteEvent as SftpEvent, RemoteKind as EntryKind,
+};
 
 /// Conexão SFTP em segundo plano. 'send' e 'is_closed' são seguros para a UI.
 pub struct SftpConnection {
@@ -751,43 +595,6 @@ fn join_remote(parent: &str, name: &str) -> String {
     } else {
         format!("{parent}/{name}")
     }
-}
-
-/// Monta o destino local de um item baixado: junta root e o caminho
-/// relativo rel (POSIX, com '/') rejeitando qualquer componente que possa
-/// escapar da pasta de destino. No Windows também recusa separador '\',
-/// prefixo de unidade e prefixo de raiz — em Unix '\' é um nome válido.
-pub fn local_dest(root: &Path, rel: &str) -> anyhow::Result<PathBuf> {
-    if rel.is_empty() || rel.contains('\0') {
-        anyhow::bail!("nome de destino inválido: {rel:?}");
-    }
-    #[cfg(windows)]
-    if rel.contains('\\') {
-        anyhow::bail!("nome de destino inválido: {rel:?}");
-    }
-
-    let mut joined = root.to_path_buf();
-    for component in rel.split('/') {
-        if component.is_empty() || component == "." || component == ".." {
-            anyhow::bail!("nome de destino inválido: {rel:?}");
-        }
-        let piece = Path::new(component);
-        if piece.components().count() != 1
-            || matches!(
-                piece.components().next(),
-                Some(Component::Prefix(_)) | Some(Component::RootDir)
-            )
-        {
-            anyhow::bail!("nome de destino inválido: {rel:?}");
-        }
-        joined.push(component);
-    }
-
-    // Defesa em profundidade: nenhum caminho pode sair da pasta escolhida.
-    if !joined.starts_with(root) {
-        anyhow::bail!("destino fora da pasta: {rel:?}");
-    }
-    Ok(joined)
 }
 
 /// Normaliza um caminho remoto POSIX absoluto: remove barras duplicadas e

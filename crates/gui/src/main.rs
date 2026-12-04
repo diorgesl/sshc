@@ -287,6 +287,7 @@ impl FormState {
         self.port = match self.protocol {
             Protocol::Ssh => "22".into(),
             Protocol::Telnet => "23".into(),
+            Protocol::Ftp => "21".into(),
             _ => String::new(),
         };
     }
@@ -1012,16 +1013,24 @@ impl App {
 
     fn reload(&mut self) {
         match Store::open(cloud::store_root()).and_then(|store| {
-            let entries = store.load_all()?;
-            Ok((store, entries))
+            let report = store.load_all_report()?;
+            Ok((store, report))
         }) {
-            Ok((store, entries)) => {
+            Ok((store, report)) => {
                 self.store = Some(store);
-                self.entries = entries;
+                self.entries = report.entries;
                 // descarta seleção de sessões que sumiram (sync, outro processo…)
                 self.selected
                     .retain(|path| self.entries.iter().any(|e| &e.path == path));
                 self.error = None;
+                if let Some(first) = report.errors.first() {
+                    self.message = Some(format!(
+                        "{} sessão(ões) ignorada(s): {} — {}",
+                        report.errors.len(),
+                        first.path.display(),
+                        first.message
+                    ));
+                }
             }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
@@ -2561,6 +2570,7 @@ impl App {
                                 ui.selectable_value(&mut form.protocol, Protocol::Ssh, "SSH");
                                 ui.selectable_value(&mut form.protocol, Protocol::Telnet, "Telnet");
                                 ui.selectable_value(&mut form.protocol, Protocol::Serial, "Serial");
+                                ui.selectable_value(&mut form.protocol, Protocol::Ftp, "FTP");
                             });
                         if before != form.protocol {
                             form.default_port();
@@ -3958,6 +3968,7 @@ fn protocol_label(p: &Protocol) -> &'static str {
         Protocol::Telnet => "telnet",
         Protocol::Serial => "serial",
         Protocol::LocalShell => "local",
+        Protocol::Ftp => "ftp",
         Protocol::Other(_) => "outro",
     }
 }
@@ -3968,6 +3979,7 @@ fn protocol_name(p: &Protocol) -> &'static str {
         Protocol::Telnet => "Telnet",
         Protocol::Serial => "Serial",
         Protocol::LocalShell => "Shell local",
+        Protocol::Ftp => "FTP",
         Protocol::Other(_) => "Outro",
     }
 }
