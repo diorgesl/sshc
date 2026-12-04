@@ -5,10 +5,10 @@ use sshc_net::remote::{
     RemoteKind,
 };
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,6 +19,8 @@ struct Config {
     has_mlsd: bool,
     reject_login: bool,
     close_after_retr: Option<usize>,
+    close_after_stor: Option<usize>,
+    reject_second: bool,
     slow: bool,
 }
 
@@ -28,6 +30,8 @@ impl Default for Config {
             has_mlsd: true,
             reject_login: false,
             close_after_retr: None,
+            close_after_stor: None,
+            reject_second: false,
             slow: false,
         }
     }
@@ -47,6 +51,7 @@ impl TestFtpServer {
         let root = root.to_path_buf();
         let config = Arc::new(Mutex::new(Config::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
         let config_thread = config.clone();
         let stop_thread = stop.clone();
         let handle = thread::spawn(move || {
@@ -59,7 +64,8 @@ impl TestFtpServer {
                 };
                 let root = root.clone();
                 let config = config_thread.clone();
-                thread::spawn(move || handle_client(stream, root, config));
+                let active = active.clone();
+                thread::spawn(move || handle_client(stream, root, config, active));
             }
         });
         Self {
@@ -103,7 +109,27 @@ impl Drop for TestFtpServer {
     }
 }
 
-fn handle_client(stream: TcpStream, root: PathBuf, config: Arc<Mutex<Config>>) {
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn handle_client(
+    stream: TcpStream,
+    root: PathBuf,
+    config: Arc<Mutex<Config>>,
+    active: Arc<AtomicUsize>,
+) {
+    let active_count = active.fetch_add(1, Ordering::SeqCst) + 1;
+    let _active_guard = ActiveGuard(active);
+    if active_count > 1 && config.lock().unwrap().reject_second {
+        let mut writer = stream;
+        send_line(&mut writer, "421 Too many connections");
+        return;
+    }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(reader_stream) = stream.try_clone() else {
@@ -113,6 +139,7 @@ fn handle_client(stream: TcpStream, root: PathBuf, config: Arc<Mutex<Config>>) {
     let reader = BufReader::new(reader_stream);
     let mut cwd = String::from("/");
     let mut passive: Option<TcpListener> = None;
+    let mut rest_offset = 0usize;
     let mut rename_from: Option<String> = None;
 
     send_line(&mut writer, "220 TestFTP ready");
@@ -143,6 +170,7 @@ fn handle_client(stream: TcpStream, root: PathBuf, config: Arc<Mutex<Config>>) {
                 send_line(&mut writer, " UTF8");
                 send_line(&mut writer, " SIZE");
                 send_line(&mut writer, " MDTM");
+                send_line(&mut writer, " REST STREAM");
                 send_line(&mut writer, "211 End");
             }
             "TYPE" => send_line(&mut writer, "200 Type set"),
@@ -201,6 +229,10 @@ fn handle_client(stream: TcpStream, root: PathBuf, config: Arc<Mutex<Config>>) {
                 let _ = has_mlsd;
                 send_listing(&root, &cwd, argument, &mut passive, false, &mut writer);
             }
+            "REST" => {
+                rest_offset = argument.parse().unwrap_or(0);
+                send_line(&mut writer, "350 Restart position accepted");
+            }
             "RETR" => {
                 let Some(path) = resolve_virtual(&cwd, argument) else {
                     send_line(&mut writer, "550 No such file");
@@ -210,13 +242,15 @@ fn handle_client(stream: TcpStream, root: PathBuf, config: Arc<Mutex<Config>>) {
                     send_line(&mut writer, "550 No such file");
                     continue;
                 };
+                let start = rest_offset.min(bytes.len());
+                rest_offset = 0;
                 let Some(mut data) = take_data(&mut passive, &mut writer) else {
                     continue;
                 };
                 send_line(&mut writer, "150 Opening binary mode data connection");
                 let config = config.lock().unwrap().clone();
                 let mut written = 0;
-                for chunk in bytes.chunks(16 * 1024) {
+                for chunk in bytes[start..].chunks(16 * 1024) {
                     if data.write_all(chunk).is_err() {
                         break;
                     }
@@ -242,10 +276,18 @@ fn handle_client(stream: TcpStream, root: PathBuf, config: Arc<Mutex<Config>>) {
                     continue;
                 };
                 let full = fs_path(&root, &path);
+                let start = rest_offset;
+                rest_offset = 0;
                 let Some(mut data) = take_data(&mut passive, &mut writer) else {
                     continue;
                 };
-                let mut file = match fs::File::create(&full) {
+                let mut file = match fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&full)
+                {
                     Ok(file) => file,
                     Err(_) => {
                         let _ = data.shutdown(Shutdown::Both);
@@ -253,8 +295,17 @@ fn handle_client(stream: TcpStream, root: PathBuf, config: Arc<Mutex<Config>>) {
                         continue;
                     }
                 };
+                if start == 0 {
+                    let _ = file.set_len(0);
+                }
+                if file.seek(SeekFrom::Start(start as u64)).is_err() {
+                    let _ = data.shutdown(Shutdown::Both);
+                    send_line(&mut writer, "550 Can't seek file");
+                    continue;
+                }
                 send_line(&mut writer, "150 Opening binary mode data connection");
                 let config = config.lock().unwrap().clone();
+                let mut total = start;
                 let mut buffer = [0u8; 16 * 1024];
                 loop {
                     match data.read(&mut buffer) {
@@ -263,13 +314,23 @@ fn handle_client(stream: TcpStream, root: PathBuf, config: Arc<Mutex<Config>>) {
                             if file.write_all(&buffer[..read]).is_err() {
                                 break;
                             }
+                            total += read;
                             if config.slow {
                                 thread::sleep(Duration::from_millis(10));
+                            }
+                            if let Some(limit) = config.close_after_stor {
+                                if total >= limit {
+                                    let _ = file.flush();
+                                    let _ = data.shutdown(Shutdown::Both);
+                                    let _ = writer.shutdown(Shutdown::Both);
+                                    return;
+                                }
                             }
                         }
                         Err(_) => break,
                     }
                 }
+                let _ = file.set_len(total as u64);
                 let _ = file.flush();
                 drop(file);
                 let _ = data.shutdown(Shutdown::Both);
@@ -869,8 +930,162 @@ fn server_drop_mid_download_emits_closed() {
             _ => {}
         }
     }
-    assert!(!output.path().join("big.bin.part").exists());
+    assert!(output.path().join("big.bin.part").is_file());
     assert!(!output.path().join("big.bin").exists());
+}
+
+#[test]
+fn resume_download_after_connection_drop() {
+    let root = TempDir::new().unwrap();
+    let bytes: Vec<u8> = (0..120_000).map(|index| (index % 251) as u8).collect();
+    fs::write(root.path().join("big.bin"), &bytes).unwrap();
+    let server = TestFtpServer::start(root.path());
+    server.config(|config| config.close_after_retr = Some(4096));
+    let connection = connect_to(&server);
+    let output = TempDir::new().unwrap();
+
+    assert!(connection.send(RemoteCmd::Download {
+        job_id: 1,
+        sources: vec!["/big.bin".into()],
+        dest: output.path().to_path_buf(),
+        policy: ConflictPolicy::Overwrite,
+    }));
+    loop {
+        match recv(&connection) {
+            RemoteEvent::Closed { .. } => break,
+            RemoteEvent::JobDone { id: 1, outcome } => {
+                panic!("não deveria terminar: {outcome:?}");
+            }
+            _ => {}
+        }
+    }
+    let part = output.path().join("big.bin.part");
+    assert!(part.is_file());
+    let part_len = fs::metadata(&part).unwrap().len();
+    assert!(part_len > 0 && part_len < bytes.len() as u64);
+    drop(connection);
+
+    server.config(|config| config.close_after_retr = None);
+    let connection = connect_to(&server);
+    let outcome = download(
+        &connection,
+        2,
+        vec!["/big.bin".into()],
+        output.path(),
+        ConflictPolicy::Overwrite,
+        no_conflict,
+    );
+    assert_eq!(outcome, JobOutcome::Completed { ignored_links: 0 });
+    assert_eq!(fs::read(output.path().join("big.bin")).unwrap(), bytes);
+    assert!(!part.exists());
+}
+
+#[test]
+fn resume_upload_after_connection_drop() {
+    let source = TempDir::new().unwrap();
+    let bytes: Vec<u8> = (0..120_000).map(|index| (index % 251) as u8).collect();
+    fs::write(source.path().join("firmware.bin"), &bytes).unwrap();
+    let root = TempDir::new().unwrap();
+    let server = TestFtpServer::start(root.path());
+    server.config(|config| config.close_after_stor = Some(4096));
+    let connection = connect_to(&server);
+
+    assert!(connection.send(RemoteCmd::Upload {
+        job_id: 1,
+        sources: vec![source.path().join("firmware.bin")],
+        dest: "/".into(),
+        policy: ConflictPolicy::Overwrite,
+    }));
+    loop {
+        match recv(&connection) {
+            RemoteEvent::Closed { .. } => break,
+            RemoteEvent::JobDone { id: 1, outcome } => {
+                panic!("não deveria terminar: {outcome:?}");
+            }
+            _ => {}
+        }
+    }
+    let part = root.path().join("firmware.bin.part");
+    assert!(part.is_file());
+    let part_len = fs::metadata(&part).unwrap().len();
+    assert!(part_len > 0 && part_len < bytes.len() as u64);
+    assert!(!root.path().join("firmware.bin").exists());
+    drop(connection);
+
+    server.config(|config| config.close_after_stor = None);
+    let connection = connect_to(&server);
+    let outcome = upload(
+        &connection,
+        2,
+        vec![source.path().join("firmware.bin")],
+        "/",
+        ConflictPolicy::Overwrite,
+        no_conflict,
+    );
+    assert_eq!(outcome, JobOutcome::Completed { ignored_links: 0 });
+    assert_eq!(fs::read(root.path().join("firmware.bin")).unwrap(), bytes);
+    assert!(!part.exists());
+}
+
+#[test]
+fn list_during_transfer_uses_second_connection() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("big.bin"), vec![9u8; 2_000_000]).unwrap();
+    let server = TestFtpServer::start(root.path());
+    server.config(|config| config.slow = true);
+    let connection = connect_to(&server);
+    let output = TempDir::new().unwrap();
+
+    assert!(connection.send(RemoteCmd::Download {
+        job_id: 1,
+        sources: vec!["/big.bin".into()],
+        dest: output.path().to_path_buf(),
+        policy: ConflictPolicy::Overwrite,
+    }));
+    loop {
+        if let RemoteEvent::JobStarted { id: 1, .. } = recv(&connection) {
+            break;
+        }
+    }
+    assert!(connection.send(RemoteCmd::List {
+        id: 2,
+        path: "/".into(),
+    }));
+
+    let mut listed_before_done = false;
+    loop {
+        match recv(&connection) {
+            RemoteEvent::Listed { id: 2, result, .. } => {
+                let entries = result.unwrap();
+                assert!(entries.iter().any(|entry| entry.name == "big.bin"));
+                listed_before_done = true;
+            }
+            RemoteEvent::JobDone { id: 1, .. } => {
+                assert!(
+                    listed_before_done,
+                    "a listagem ficou presa atrás da transferência"
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn rejected_second_connection_falls_back_to_main() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("a.txt"), b"abc").unwrap();
+    let server = TestFtpServer::start(root.path());
+    server.config(|config| config.reject_second = true);
+    let connection = connect_to(&server);
+    assert!(
+        connection.note.contains("uma conexão"),
+        "{}",
+        connection.note
+    );
+    let entries = list(&connection, 1, "/").unwrap();
+    assert!(entries.iter().any(|entry| entry.name == "a.txt"));
 }
 
 #[test]

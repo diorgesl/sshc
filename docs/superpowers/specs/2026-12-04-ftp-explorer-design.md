@@ -1,6 +1,6 @@
 # FTP Explorer — design
 
-**Status:** implementado (2026-12-04)
+**Status:** implementado (0.5.0) e evoluído para 0.6.0 em 2026-12-04
 **Data:** 2026-12-04
 **Contexto:** sshc 0.4.0 — cliente SSH multi-sessão em Rust/egui. Este documento
 descreve a primeira versão do navegador de arquivos FTP (FTP puro), reusando o
@@ -750,3 +750,23 @@ Cada fatia termina com `cargo test` verde e a anterior utilizável.
   transferência espera o job atual.
 - O smoke real (`SSHC_GUI_SMOKE=1` + pyftpdlib anônimo) conectou, listou e
   mostrou a aba FTP; a suíte cobre o servidor próprio.
+
+### 13.1 Evolução 0.6.0
+
+- **Retomada:** downloads mantêm o `.part` em queda/erro e continuam com
+  `REST`; uploads gravam `<destino>.part` no servidor, retomam pelo tamanho do
+  temporário e só então fazem `RNFR`/`RNTO`. Cancelamento explícito remove o
+  `.part` local e tenta remover o remoto.
+- **Retry:** jobs `Interrupted` ganharam **Retomar** na fila; o retry usa
+  `Overwrite` para não repetir conflitos de arquivos já concluídos. O `.part`
+  sobrevive à reconexão e é a fonte do offset.
+- **Segunda conexão:** o ator abre uma conexão de controle auxiliar para
+  `List`/`Mkdir`/`Rename`/`Delete`/`Chmod`; se o servidor recusar, cai para a
+  principal com aviso na nota. A transferência continua uma por vez.
+- **Testes:** o `TestFtpServer` aprendeu `REST`, `REST STREAM`, `STOR` com
+  offset, queda no meio de RETR/STOR e recusa da segunda conexão. Cobertura
+  nova: retomada de download/upload, listagem durante transferência e fallback
+  sem a segunda sessão.
+- **Limites mantidos:** sem FTPS/TLS, modo ativo, IPv6/EPSV dedicado, ABOR ou
+  codificação não-UTF8. Servidor sem `REST` reinicia; servidor sem rename deixa
+  o `.part` remoto. O retry não pula arquivos já concluídos; usa Overwrite.

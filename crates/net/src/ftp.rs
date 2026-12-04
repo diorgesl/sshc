@@ -10,8 +10,8 @@ use crate::remote::{
 };
 use sshc_core::Session;
 use std::collections::{HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,14 +59,34 @@ impl FtpConnectError {
 /// Conexão FTP em segundo plano.
 pub struct FtpConnection {
     commands: Sender<RemoteCmd>,
+    /// Conexão auxiliar para List/ops enquanto a principal transfere.
+    browse: Option<Sender<RemoteCmd>>,
     pub events: Receiver<RemoteEvent>,
     closed: Arc<AtomicBool>,
     pub note: String,
     pub home: Option<String>,
 }
 
+fn is_browse_command(command: &RemoteCmd) -> bool {
+    matches!(
+        command,
+        RemoteCmd::List { .. }
+            | RemoteCmd::Mkdir { .. }
+            | RemoteCmd::Rename { .. }
+            | RemoteCmd::Delete { .. }
+            | RemoteCmd::Chmod { .. }
+    )
+}
+
 impl FtpConnection {
     pub fn send(&self, command: RemoteCmd) -> bool {
+        if is_browse_command(&command) {
+            if let Some(browse) = &self.browse {
+                if browse.send(command.clone()).is_ok() {
+                    return true;
+                }
+            }
+        }
         self.commands.send(command).is_ok()
     }
 
@@ -78,6 +98,9 @@ impl FtpConnection {
 impl Drop for FtpConnection {
     fn drop(&mut self) {
         let _ = self.commands.send(RemoteCmd::Disconnect);
+        if let Some(browse) = &self.browse {
+            let _ = browse.send(RemoteCmd::Disconnect);
+        }
     }
 }
 
@@ -140,9 +163,23 @@ struct Hints {
     note: String,
     home: Option<String>,
     has_mlsd: bool,
+    has_rest: bool,
+}
+
+struct ReadyInfo {
+    note: String,
+    home: Option<String>,
+    browse: Option<Sender<RemoteCmd>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerRole {
+    Main,
+    Browse,
 }
 
 struct Worker {
+    role: WorkerRole,
     session: Session,
     creds: FtpCredentials,
     ftp: FtpStream,
@@ -163,50 +200,100 @@ pub fn connect(session: &Session, creds: FtpCredentials) -> Result<FtpConnection
     let endpoint = format!("{}:{}", session.host, session.port);
     let (command_tx, command_rx) = channel::<RemoteCmd>();
     let (event_tx, event_rx) = channel::<RemoteEvent>();
-    let (ready_tx, ready_rx) = channel::<Result<(String, Option<String>), FtpConnectError>>();
+    let (ready_tx, ready_rx) = channel::<Result<ReadyInfo, FtpConnectError>>();
     let closed = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
 
     let closed_thread = closed.clone();
     let stop_thread = stop.clone();
-    thread::spawn(move || match open_ftp(&session, &creds) {
-        Ok((ftp, hints)) => {
-            if ready_tx
-                .send(Ok((hints.note.clone(), hints.home.clone())))
-                .is_err()
-            {
+    thread::spawn(move || {
+        let (main_ftp, main_hints) = match open_ftp(&session, &creds) {
+            Ok(opened) => opened,
+            Err(error) => {
+                let _ = ready_tx.send(Err(error));
                 closed_thread.store(true, Ordering::Relaxed);
                 return;
             }
-            let worker = Worker {
-                session,
-                creds,
-                ftp,
-                hints,
-                commands: command_rx,
-                events: event_tx,
-                closed: closed_thread,
-                stop: stop_thread,
-                deferred: VecDeque::new(),
-                queue: VecDeque::new(),
-                last_noop: Instant::now(),
-                needs_reconnect: false,
-            };
-            worker.run();
-        }
-        Err(error) => {
-            let _ = ready_tx.send(Err(error));
+        };
+        // A segunda conexão é opcional: se o servidor limitar sessões, o
+        // explorer continua com a principal e as listagens esperam o job.
+        let browse = open_ftp(&session, &creds).ok();
+        let (browse_tx, browse_rx) = if browse.is_some() {
+            let (tx, rx) = channel::<RemoteCmd>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let note = if browse.is_some() {
+            main_hints.note.clone()
+        } else {
+            format!(
+                "{} · uma conexão (servidor recusou a segunda)",
+                main_hints.note
+            )
+        };
+        let info = ReadyInfo {
+            note,
+            home: main_hints.home.clone(),
+            browse: browse_tx,
+        };
+        if ready_tx.send(Ok(info)).is_err() {
             closed_thread.store(true, Ordering::Relaxed);
+            return;
         }
+
+        if let (Some((browse_ftp, browse_hints)), Some(browse_commands)) = (browse, browse_rx) {
+            let browse_closed = Arc::new(AtomicBool::new(false));
+            let browse_stop = Arc::new(AtomicBool::new(false));
+            let browse_events = event_tx.clone();
+            let browse_session = session.clone();
+            let browse_creds = creds.clone();
+            thread::spawn(move || {
+                let worker = Worker {
+                    role: WorkerRole::Browse,
+                    session: browse_session,
+                    creds: browse_creds,
+                    ftp: browse_ftp,
+                    hints: browse_hints,
+                    commands: browse_commands,
+                    events: browse_events,
+                    closed: browse_closed,
+                    stop: browse_stop,
+                    deferred: VecDeque::new(),
+                    queue: VecDeque::new(),
+                    last_noop: Instant::now(),
+                    needs_reconnect: false,
+                };
+                worker.run();
+            });
+        }
+
+        let worker = Worker {
+            role: WorkerRole::Main,
+            session,
+            creds,
+            ftp: main_ftp,
+            hints: main_hints,
+            commands: command_rx,
+            events: event_tx,
+            closed: closed_thread,
+            stop: stop_thread,
+            deferred: VecDeque::new(),
+            queue: VecDeque::new(),
+            last_noop: Instant::now(),
+            needs_reconnect: false,
+        };
+        worker.run();
     });
 
     match ready_rx.recv_timeout(CONNECT_TIMEOUT) {
-        Ok(Ok((note, home))) => Ok(FtpConnection {
+        Ok(Ok(info)) => Ok(FtpConnection {
             commands: command_tx,
+            browse: info.browse,
             events: event_rx,
             closed,
-            note,
-            home,
+            note: info.note,
+            home: info.home,
         }),
         Ok(Err(error)) => {
             closed.store(true, Ordering::Relaxed);
@@ -252,6 +339,7 @@ fn open_ftp(
     let has = |name: &str| features.keys().any(|key| key.eq_ignore_ascii_case(name));
     let has_mlsd = has("MLSD");
     let has_utf8 = has("UTF8");
+    let has_rest = has("REST");
     if has_utf8 {
         let _ = ftp.opts("UTF8", Some("ON"));
     }
@@ -282,6 +370,7 @@ fn open_ftp(
             note,
             home,
             has_mlsd,
+            has_rest,
         },
     ))
 }
@@ -377,7 +466,9 @@ impl Worker {
     }
 
     fn connection_lost(&mut self, reason: String) {
-        let _ = self.events.send(RemoteEvent::Closed { reason });
+        if self.role == WorkerRole::Main {
+            let _ = self.events.send(RemoteEvent::Closed { reason });
+        }
         self.stop.store(true, Ordering::Relaxed);
         self.closed.store(true, Ordering::Relaxed);
         self.needs_reconnect = false;
@@ -388,6 +479,19 @@ impl Worker {
     }
 
     fn dispatch(&mut self, command: RemoteCmd) {
+        if self.role == WorkerRole::Browse
+            && !matches!(
+                &command,
+                RemoteCmd::List { .. }
+                    | RemoteCmd::Mkdir { .. }
+                    | RemoteCmd::Rename { .. }
+                    | RemoteCmd::Delete { .. }
+                    | RemoteCmd::Chmod { .. }
+                    | RemoteCmd::Disconnect
+            )
+        {
+            return;
+        }
         match command {
             RemoteCmd::List { id, path } => self.handle_list(id, path),
             RemoteCmd::Mkdir { id, path } => {
@@ -993,7 +1097,7 @@ impl Worker {
                             }
                         }
                     }
-                    self.download_file(&job, &item.remote, &dest, &mut progress)
+                    self.download_file(&job, &item.remote, &dest, item.size, &mut progress)
                 }
                 (Direction::Upload, PlannedKind::File) => {
                     let stat = match self.stat_remote(&item.remote) {
@@ -1214,16 +1318,64 @@ impl Worker {
         job: &Job,
         remote: &str,
         local: &Path,
+        size: u64,
         progress: &mut Progress,
     ) -> Result<(), JobError> {
         let part = part_path(local);
+        let mut offset = local_part_len(&part);
+        if offset > size {
+            let _ = fs::remove_file(&part);
+            offset = 0;
+        }
+        if offset > 0 && size > 0 {
+            if self.hints.has_rest {
+                match self.ftp.resume_transfer(offset as usize) {
+                    Ok(()) => {}
+                    Err(error) if is_unsupported(&error) => {
+                        self.hints.has_rest = false;
+                        let _ = fs::remove_file(&part);
+                        offset = 0;
+                    }
+                    Err(error) => {
+                        return Err(ftp_job_error("retomando download", error));
+                    }
+                }
+            } else {
+                let _ = fs::remove_file(&part);
+                offset = 0;
+            }
+        }
+
         let mut guard = PartGuard::new(part.clone());
-        let mut output = File::create(&part)
+        let mut output = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(offset > 0)
+            .truncate(offset == 0)
+            .open(&part)
             .map_err(|error| JobError::Failed(format!("criando {}: {error}", part.display())))?;
-        let mut input = self
-            .ftp
-            .retr_as_stream(remote)
-            .map_err(|error| ftp_job_error("abrindo arquivo remoto", error))?;
+        progress.seed(offset);
+        if size > 0 && offset == size {
+            drop(output);
+            if let Err(error) = fs::rename(&part, local) {
+                guard.preserve();
+                return Err(JobError::Failed(format!(
+                    "renomeando {}: {error}",
+                    part.display()
+                )));
+            }
+            guard.disarm();
+            progress.item_done();
+            return Ok(());
+        }
+
+        let mut input = match self.ftp.retr_as_stream(remote) {
+            Ok(input) => input,
+            Err(error) => {
+                guard.preserve();
+                return Err(ftp_job_error("abrindo arquivo remoto", error));
+            }
+        };
         let _ = input.get_ref().set_read_timeout(Some(DATA_POLL));
 
         let mut buffer = vec![0u8; CHUNK_SIZE];
@@ -1232,7 +1384,12 @@ impl Worker {
                 self.needs_reconnect = true;
                 return Err(JobError::Cancelled);
             }
-            self.drain_control(job)?;
+            if let Err(error) = self.drain_control(job) {
+                if !matches!(error, JobError::Cancelled) {
+                    guard.preserve();
+                }
+                return Err(error);
+            }
             match input.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {
@@ -1242,24 +1399,36 @@ impl Worker {
                     progress.add(read as u64, remote);
                 }
                 Err(error) if is_would_block(&error) => {
-                    self.drain_control(job)?;
+                    if let Err(error) = self.drain_control(job) {
+                        if !matches!(error, JobError::Cancelled) {
+                            guard.preserve();
+                        }
+                        return Err(error);
+                    }
                 }
                 Err(error) => {
+                    guard.preserve();
                     return Err(JobError::Failed(format!("lendo {remote}: {error}")));
                 }
             }
         }
 
-        self.ftp
-            .finalize_retr_stream(input)
-            .map_err(|error| ftp_job_error("fechando transferência", error))?;
+        if let Err(error) = self.ftp.finalize_retr_stream(input) {
+            guard.preserve();
+            return Err(ftp_job_error("fechando transferência", error));
+        }
         if job.cancel.load(Ordering::Relaxed) || self.stop.load(Ordering::Relaxed) {
             self.needs_reconnect = true;
             return Err(JobError::Cancelled);
         }
         drop(output);
-        fs::rename(&part, local)
-            .map_err(|error| JobError::Failed(format!("renomeando {}: {error}", part.display())))?;
+        if let Err(error) = fs::rename(&part, local) {
+            guard.preserve();
+            return Err(JobError::Failed(format!(
+                "renomeando {}: {error}",
+                part.display()
+            )));
+        }
         guard.disarm();
         progress.item_done();
         Ok(())
@@ -1272,56 +1441,151 @@ impl Worker {
         remote: &str,
         progress: &mut Progress,
     ) -> Result<(), JobError> {
-        let mut input = File::open(local)
-            .map_err(|error| JobError::Failed(format!("abrindo {}: {error}", local.display())))?;
-        let mut output = self
-            .ftp
-            .put_with_stream(remote)
-            .map_err(|error| ftp_job_error("criando arquivo remoto", error))?;
-        let _ = output.get_ref().set_write_timeout(Some(DATA_POLL));
-
-        let mut buffer = vec![0u8; CHUNK_SIZE];
-        loop {
-            if job.cancel.load(Ordering::Relaxed) || self.stop.load(Ordering::Relaxed) {
-                self.needs_reconnect = true;
-                return Err(JobError::Cancelled);
+        let part = remote_part_path(remote);
+        let local_size = fs::metadata(local)
+            .map_err(|error| JobError::Failed(format!("lendo {}: {error}", local.display())))?
+            .len();
+        let part_stat = self.stat_remote(&part)?;
+        let part_exists = part_stat.is_some();
+        let mut offset = match part_stat {
+            Some(stat) if stat.kind == RemoteKind::File => stat.size,
+            Some(_) => {
+                return Err(JobError::Failed(format!(
+                    "o temporário {part} existe e não é arquivo"
+                )));
             }
-            self.drain_control(job)?;
-            let read = input
-                .read(&mut buffer)
-                .map_err(|error| JobError::Failed(format!("lendo {}: {error}", local.display())))?;
-            if read == 0 {
-                break;
-            }
-            let mut written = 0;
-            while written < read {
-                match output.write(&buffer[written..read]) {
-                    Ok(0) => {
-                        return Err(JobError::Failed(format!(
-                            "servidor não aceitou bytes em {remote}"
-                        )));
-                    }
-                    Ok(count) => written += count,
-                    Err(error) if is_would_block(&error) => {
-                        self.drain_control(job)?;
-                    }
-                    Err(error) => {
-                        return Err(JobError::Failed(format!("gravando {remote}: {error}")));
-                    }
+            None => 0,
+        };
+        if offset > local_size {
+            self.cleanup_remote_part(&part);
+            offset = 0;
+        }
+        if offset < local_size && offset > 0 && !self.hints.has_rest {
+            self.cleanup_remote_part(&part);
+            offset = 0;
+        }
+        if offset > 0 && offset < local_size && self.hints.has_rest {
+            match self.ftp.resume_transfer(offset as usize) {
+                Ok(()) => {}
+                Err(error) if is_unsupported(&error) => {
+                    self.hints.has_rest = false;
+                    self.cleanup_remote_part(&part);
+                    offset = 0;
+                }
+                Err(error) => {
+                    return Err(ftp_job_error("retomando upload", error));
                 }
             }
-            progress.add(read as u64, remote);
+        }
+        progress.seed(offset);
+
+        if offset < local_size {
+            let mut input = File::open(local).map_err(|error| {
+                JobError::Failed(format!("abrindo {}: {error}", local.display()))
+            })?;
+            if offset > 0 {
+                input.seek(SeekFrom::Start(offset)).map_err(|error| {
+                    JobError::Failed(format!("posicionando {}: {error}", local.display()))
+                })?;
+            }
+            let mut output = self
+                .ftp
+                .put_with_stream(&part)
+                .map_err(|error| ftp_job_error("criando temporário remoto", error))?;
+            let _ = output.get_ref().set_write_timeout(Some(DATA_POLL));
+
+            let mut buffer = vec![0u8; CHUNK_SIZE];
+            loop {
+                if job.cancel.load(Ordering::Relaxed) || self.stop.load(Ordering::Relaxed) {
+                    self.cleanup_remote_part(&part);
+                    self.needs_reconnect = true;
+                    return Err(JobError::Cancelled);
+                }
+                if let Err(error) = self.drain_control(job) {
+                    if matches!(error, JobError::Cancelled) {
+                        self.cleanup_remote_part(&part);
+                    }
+                    return Err(error);
+                }
+                let read = input.read(&mut buffer).map_err(|error| {
+                    JobError::Failed(format!("lendo {}: {error}", local.display()))
+                })?;
+                if read == 0 {
+                    break;
+                }
+                let mut written = 0;
+                while written < read {
+                    match output.write(&buffer[written..read]) {
+                        Ok(0) => {
+                            return Err(JobError::Failed(format!(
+                                "servidor não aceitou bytes em {part}"
+                            )));
+                        }
+                        Ok(count) => written += count,
+                        Err(error) if is_would_block(&error) => {
+                            if let Err(error) = self.drain_control(job) {
+                                if matches!(error, JobError::Cancelled) {
+                                    self.cleanup_remote_part(&part);
+                                }
+                                return Err(error);
+                            }
+                        }
+                        Err(error) => {
+                            return Err(JobError::Failed(format!("gravando {part}: {error}")));
+                        }
+                    }
+                }
+                progress.add(read as u64, remote);
+            }
+
+            self.ftp
+                .finalize_put_stream(output)
+                .map_err(|error| ftp_job_error("fechando transferência", error))?;
+        } else if offset == 0 && local_size == 0 && !part_exists {
+            // Arquivo vazio: cria o temporário para poder renomear.
+            let output = self
+                .ftp
+                .put_with_stream(&part)
+                .map_err(|error| ftp_job_error("criando temporário remoto", error))?;
+            self.ftp
+                .finalize_put_stream(output)
+                .map_err(|error| ftp_job_error("fechando transferência", error))?;
         }
 
-        self.ftp
-            .finalize_put_stream(output)
-            .map_err(|error| ftp_job_error("fechando transferência", error))?;
         if job.cancel.load(Ordering::Relaxed) || self.stop.load(Ordering::Relaxed) {
+            self.cleanup_remote_part(&part);
             self.needs_reconnect = true;
             return Err(JobError::Cancelled);
         }
+        self.finish_upload_rename(&part, remote)?;
         progress.item_done();
         Ok(())
+    }
+
+    fn cleanup_remote_part(&mut self, part: &str) {
+        let _ = self.ftp.rm(part);
+    }
+
+    fn finish_upload_rename(&mut self, part: &str, remote: &str) -> Result<(), JobError> {
+        if self.stat_remote(remote)?.is_some() {
+            self.ftp
+                .rm(remote)
+                .map_err(|error| ftp_job_error("substituindo destino", error))?;
+        }
+        match self.ftp.rename(part, remote) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Se o destino reapareceu (corrida), tenta remover e renomear
+                // uma vez; o temporário completo fica para um novo retry.
+                if self.stat_remote(remote)?.is_some() {
+                    let _ = self.ftp.rm(remote);
+                    if self.ftp.rename(part, remote).is_ok() {
+                        return Ok(());
+                    }
+                }
+                Err(ftp_job_error("renomeando temporário", error))
+            }
+        }
     }
 
     fn numbered_remote(&mut self, path: &str) -> Result<String, JobError> {
@@ -1356,6 +1620,10 @@ impl Progress {
             bytes_total,
             last: Instant::now(),
         }
+    }
+
+    fn seed(&mut self, bytes: u64) {
+        self.bytes_done += bytes;
     }
 
     fn add(&mut self, bytes: u64, current: &str) {
@@ -1399,6 +1667,11 @@ impl PartGuard {
     }
 
     fn disarm(&mut self) {
+        self.keep = true;
+    }
+
+    /// Mantém o `.part` para uma retomada futura.
+    fn preserve(&mut self) {
         self.keep = true;
     }
 }
@@ -1629,6 +1902,18 @@ fn part_path(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_os_string();
     name.push(".part");
     PathBuf::from(name)
+}
+
+fn remote_part_path(remote: &str) -> String {
+    format!("{remote}.part")
+}
+
+fn local_part_len(path: &Path) -> u64 {
+    fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
+        .unwrap_or(0)
 }
 
 fn numbered(path: &str, number: u32) -> String {

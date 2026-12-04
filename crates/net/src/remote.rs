@@ -70,7 +70,7 @@ pub enum JobOutcome {
 }
 
 /// O que a UI manda para o ator remoto.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum RemoteCmd {
     List {
         id: u64,

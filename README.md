@@ -297,29 +297,40 @@ panes, filtros, fila, conflitos, drag & drop e edição remota do SFTP.
 - **Senha:** no diálogo FTP, "Salvar no Keychain" usa o Keychain do macOS. No
   Windows/Linux a senha é pedida a cada conexão. Nada vai para o TOML/sync.
 - **Sem criptografia:** FTP puro manda a senha em claro. O aviso aparece no
-  formulário e na aba; não há FTPS/TLS na v1.
-- **Conexão:** modo passivo, uma transferência por vez (a conexão de controle é
-  única). A listagem prefere `MLSD` e cai para `LIST`; nomes em UTF-8.
+  formulário e na aba; não há FTPS/TLS nesta versão.
+- **Conexão:** modo passivo; uma transferência por vez. Quando o servidor
+  permite, uma **segunda conexão de controle** atende listagens e operações
+  enquanto a principal transfere; se ele recusar, o app avisa e a listagem
+  espera o job. A listagem prefere `MLSD` e cai para `LIST`; nomes em UTF-8.
+- **Retomada:** downloads e uploads usam `.part`; depois de uma queda ou erro, o
+  job fica **interrompida** e **Retomar** continua do ponto onde parou via
+  `REST` (se o servidor suportar; senão recomeça). O upload grava
+  `<nome>.part` no servidor e só renomeia no fim, para não deixar
+  firmware/config pela metade.
 - **Operações:** navegar, criar pasta, renomear, excluir (recursivo), subir,
   baixar, cancelar e resolver conflitos. `chmod` e criação de links não existem
   no FTP; a UI esconde essas ações.
 - **Caminho remoto:** POSIX absoluto; `~` não é expandido.
 - **Queda:** a aba mostra "conexão encerrada"; Reconectar usa as credenciais da
-  memória. A fila não é retomada.
+  memória. A fila não é retomada automaticamente: reconecte e clique em
+  **Retomar** no job interrompido.
 - **Persistência:** os caminhos ficam no mesmo `sftp.json`, com chave
   `ftp:host:porta:usuário`; SFTP e FTP não se misturam.
 
 Sessões FTP importadas do SecureCRT (`Protocol Name=FTP`) passam a ser
 reconhecidas. O TOML usa `protocol = "ftp"`; versões antigas (0.4.0) não sabem
 ler esse valor e mostram a store vazia até atualizar — o `sync` continua
-varrendo por caminho e não apaga nada. O FTP também não tem retomada, modo ativo,
-IPv6/EPSV dedicado nem codificação não-UTF8.
+varrendo por caminho e não apaga nada. O FTP também não tem modo ativo,
+IPv6/EPSV dedicado nem codificação não-UTF8. Servidores que recusam `REST`
+recomeçam a transferência do zero; servidores que recusam `RNFR/RNTO` deixam o
+`.part` remoto e o upload falha. Um `.part` antigo é reaproveitado pelo tamanho;
+se o arquivo remoto mudou, apague o parcial antes de retomar.
 
 ## Atualizações
 
 Na inicialização o app consulta `releases/latest` no GitHub. A versão atual
-aparece no canto direito da barra de status (`v0.5.0`) e vira
-`↑ v0.5.1 disponível` quando há release novo — clicar abre a janela de
+aparece no canto direito da barra de status (`v0.6.0`) e vira
+`↑ v0.6.1 disponível` quando há release novo — clicar abre a janela de
 atualização (com “Verificar de novo”).
 
 No **macOS arm64 rodando pelo `.app`**, “Baixar e reiniciar” baixa o zip,
@@ -335,7 +346,7 @@ release** para instalar manualmente. Não há substituição silenciosa: só dep
 do clique. A primeira versão com updater precisa ser instalada à mão uma vez.
 
 Para ver a UI de atualização sem esperar uma release nova:
-`SSHC_UPDATE_FROM=0.3.3` simula uma versão antiga (o app encontra o v0.5.0
+`SSHC_UPDATE_FROM=0.3.3` simula uma versão antiga (o app encontra o v0.6.0
 real). Nesse modo de teste a instalação fica desabilitada — sem ele, o
 “Baixar e reiniciar” instala a última release de verdade.
 

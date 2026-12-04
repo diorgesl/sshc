@@ -60,6 +60,18 @@ impl JobState {
         matches!(self, Self::Queued | Self::Running)
     }
 
+    pub fn can_retry(self) -> bool {
+        matches!(self, Self::Failed | Self::Interrupted)
+    }
+
+    fn retry_label(self) -> &'static str {
+        if self == Self::Interrupted {
+            "Retomar"
+        } else {
+            "Tentar de novo"
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Queued => "na fila",
@@ -1678,6 +1690,16 @@ impl FilesTab {
     }
 
     fn enqueue(&mut self, direction: Direction, label: String, retry: RetrySpec) -> Option<u64> {
+        self.enqueue_with_policy(direction, label, retry, ConflictPolicy::Ask)
+    }
+
+    fn enqueue_with_policy(
+        &mut self,
+        direction: Direction,
+        label: String,
+        retry: RetrySpec,
+        policy: ConflictPolicy,
+    ) -> Option<u64> {
         if self.conn.is_none() {
             self.status = Some("sem conexão".to_string());
             return None;
@@ -1689,13 +1711,13 @@ impl FilesTab {
                 job_id: id,
                 sources: sources.clone(),
                 dest: dest.clone(),
-                policy: ConflictPolicy::Ask,
+                policy,
             }),
             RetrySpec::Upload { sources, dest } => conn.send(RemoteCmd::Upload {
                 job_id: id,
                 sources: sources.clone(),
                 dest: dest.clone(),
-                policy: ConflictPolicy::Ask,
+                policy,
             }),
         };
         if !sent {
@@ -1720,13 +1742,14 @@ impl FilesTab {
         Some(id)
     }
 
-    /// Reenfileira um job que falhou com um id novo; o registro antigo fica
-    /// no histórico até "Limpar concluídas".
+    /// Reenfileira um job que falhou ou foi interrompido com um id novo; o
+    /// registro antigo fica no histórico até "Limpar concluídas". O retry usa
+    /// Overwrite para não repetir conflitos de arquivos já concluídos.
     pub fn retry_job(&mut self, id: u64) {
         let Some(job) = self.jobs.iter().find(|job| job.id == id) else {
             return;
         };
-        if job.state != JobState::Failed {
+        if !job.state.can_retry() {
             return;
         }
         let direction = job.direction;
@@ -1739,7 +1762,7 @@ impl FilesTab {
             self.request_send_back(edit);
             return;
         }
-        self.enqueue(direction, label, retry);
+        self.enqueue_with_policy(direction, label, retry, ConflictPolicy::Overwrite);
     }
 
     /// Reconhece o RetrySpec de um upload gerado pelo envio de volta.
@@ -3610,8 +3633,8 @@ fn queue_panel(ui: &mut egui::Ui, tab: &mut FilesTab) {
                         {
                             cancel = Some(job.id);
                         }
-                        if job.state == JobState::Failed
-                            && ui.small_button("Tentar de novo").clicked()
+                        if job.state.can_retry()
+                            && ui.small_button(job.state.retry_label()).clicked()
                         {
                             retry = Some(job.id);
                         }
@@ -7388,6 +7411,15 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("já está em edição"));
+    }
+
+    #[test]
+    fn retry_is_available_for_failed_and_interrupted() {
+        assert!(JobState::Failed.can_retry());
+        assert!(JobState::Interrupted.can_retry());
+        assert!(!JobState::Done.can_retry());
+        assert!(!JobState::Cancelled.can_retry());
+        assert_eq!(JobState::Interrupted.retry_label(), "Retomar");
     }
 
     #[test]
