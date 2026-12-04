@@ -2407,6 +2407,8 @@ impl russh_sftp::server::Handler for SftpFs {
         attrs: FileAttributes,
     ) -> Result<Status, StatusCode> {
         let local = self.local(&path)?;
+        #[cfg(not(unix))]
+        let _ = &local;
         #[cfg(unix)]
         if let Some(mode) = attrs.permissions {
             use std::os::unix::fs::PermissionsExt;

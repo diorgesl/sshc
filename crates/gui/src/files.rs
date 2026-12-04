@@ -2784,6 +2784,8 @@ fn make_edit_dir_private(dir: &Path, metadata: &std::fs::Metadata) -> anyhow::Re
     }
     #[cfg(not(unix))]
     let _ = metadata;
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 
