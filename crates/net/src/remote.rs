@@ -3,6 +3,7 @@
 //! A UI fala só estes tipos; cada ator traduz para o seu protocolo. O
 //! `RemoteConnection` embrulha o ator escolhido e expõe a mesma superfície.
 
+use crate::ftp::FtpConnection;
 use crate::sftp::SftpConnection;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -203,6 +204,7 @@ pub fn ftp_caps() -> RemoteCaps {
 
 enum RemoteInner {
     Sftp(SftpConnection),
+    Ftp(FtpConnection),
 }
 
 /// Conexão remota pronta para a UI: SFTP ou FTP.
@@ -225,21 +227,33 @@ impl RemoteConnection {
         }
     }
 
+    pub fn from_ftp(conn: FtpConnection) -> Self {
+        Self {
+            note: conn.note.clone(),
+            home: conn.home.clone(),
+            caps: ftp_caps(),
+            inner: RemoteInner::Ftp(conn),
+        }
+    }
+
     pub fn send(&self, cmd: RemoteCmd) -> bool {
         match &self.inner {
             RemoteInner::Sftp(conn) => conn.send(cmd),
+            RemoteInner::Ftp(conn) => conn.send(cmd),
         }
     }
 
     pub fn events(&self) -> &Receiver<RemoteEvent> {
         match &self.inner {
             RemoteInner::Sftp(conn) => &conn.events,
+            RemoteInner::Ftp(conn) => &conn.events,
         }
     }
 
     pub fn is_closed(&self) -> bool {
         match &self.inner {
             RemoteInner::Sftp(conn) => conn.is_closed(),
+            RemoteInner::Ftp(conn) => conn.is_closed(),
         }
     }
 }
